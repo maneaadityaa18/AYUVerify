@@ -1,21 +1,52 @@
 import pymongo
-from datetime import datetime
+from datetime import datetime, timezone
 from .config import settings
 from .security import hash_password
 
-client = pymongo.MongoClient(settings.MONGODB_URI)
+client = pymongo.MongoClient(settings.MONGODB_URI, serverSelectionTimeoutMS=3000)
 db = client[settings.DATABASE_NAME]
+
+def setup_indexes():
+    """Configures performance and uniqueness indexes safely across collections."""
+    try:
+        # Users
+        db["users"].create_index("email", unique=True)
+        db["users"].create_index("participantId", unique=True)
+
+        # Materials
+        db["materials"].create_index("materialId", unique=True)
+        db["materials"].create_index("materialName")
+
+        # Identifications
+        db["identifications"].create_index("identificationId", unique=True)
+        db["identifications"].create_index("userId")
+        db["identifications"].create_index("createdAt")
+
+        # Batches
+        db["batches"].create_index("batchId", unique=True)
+        db["batches"].create_index("identificationId")
+        db["batches"].create_index("createdBy")
+        db["batches"].create_index("currentOwner")
+        db["batches"].create_index("status")
+
+        # Transfers
+        db["transfers"].create_index("transferId", unique=True)
+        db["transfers"].create_index("batchId")
+        db["transfers"].create_index("recipientId")
+        db["transfers"].create_index("senderId")
+        db["transfers"].create_index("status")
+    except Exception as e:
+        print(f"[Database]: Index setup notice (offline or existing): {e}")
 
 def seed_database():
     """
     Seeds initial botanical knowledge records and default supply-chain test users
-    into the database idempotently.
+    into the database idempotently WITHOUT deleting existing or custom records.
     """
+    setup_indexes()
     materials_collection = db["materials"]
-    
-    # Ensure only MAT-001 and MAT-002 exist in database (delete others)
-    materials_collection.delete_many({"materialId": {"$nin": ["MAT-001", "MAT-002"]}})
-    
+
+    # Non-destructive seeding: Never delete user-added or custom materials
     default_materials = [
         {
             "materialId": "MAT-001",
@@ -38,16 +69,14 @@ def seed_database():
             "description": "Rich source of Vitamin C, widely used in Ayurvedic formulations like Chyawanprash for rejuvenation."
         }
     ]
-    
+
     for mat in default_materials:
-        # If it exists, update it to make sure it matches our seeded data, otherwise insert
         existing = materials_collection.find_one({"materialId": mat["materialId"]})
         if not existing:
             materials_collection.insert_one(mat)
             print(f"[Database Seeding]: Successfully seeded {mat['materialName']}.")
         else:
             materials_collection.replace_one({"materialId": mat["materialId"]}, mat)
-            print(f"[Database Seeding]: Successfully updated {mat['materialName']}.")
 
     # Seed default role test users idempotently
     users_collection = db["users"]
@@ -96,6 +125,15 @@ def seed_database():
             "role": "EXPERT",
             "organizationName": "Central Botanical Research Inst",
             "location": "New Delhi"
+        },
+        {
+            "participantId": "ADM-0001",
+            "name": "System Administrator",
+            "email": "admin@ayurverify.com",
+            "password": "Password123!",
+            "role": "ADMIN",
+            "organizationName": "AYUVerify Network Operations",
+            "location": "Central Directorate"
         }
     ]
 
@@ -110,8 +148,7 @@ def seed_database():
                 "role": u["role"],
                 "organizationName": u["organizationName"],
                 "location": u["location"],
-                "createdAt": datetime.utcnow().isoformat()
+                "createdAt": datetime.now(timezone.utc).isoformat()
             }
             users_collection.insert_one(user_doc)
             print(f"[Database Seeding]: Created test user {u['email']} ({u['role']}).")
-

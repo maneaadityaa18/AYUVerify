@@ -195,8 +195,8 @@ export const ReviewDetails: React.FC = () => {
 
   const { identification } = rev;
   
-  // Base API url to construct full image path (image url is relative /uploads/...)
-  const backendBase = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace('/api/v1', '') : 'http://localhost:8000';
+  // Base API url to construct full image path (falls back to relative path routed by Vite proxy)
+  const backendBase = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace('/api/v1', '') : '';
   const fullImageUrl = identification?.imageUrl ? `${backendBase}${identification.imageUrl}` : '';
 
   return (

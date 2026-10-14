@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios';
 
-// Get base URL from environment variables, following Vite conventions
-const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
+// Get base URL from environment variables, falling back to Vite proxy /api/v1
+const BASE_URL = import.meta.env.VITE_API_URL || '/api/v1';
 
 export const api = axios.create({
   baseURL: BASE_URL,
@@ -53,10 +53,13 @@ const HTTP_ERROR_MAP: Record<number, string> = {
 const CODE_ERROR_MAP: Record<string, string> = {
   BATCH_NOT_TRANSFERABLE: 'This batch cannot be transferred in its current state.',
   RECIPIENT_NOT_FOUND: 'The selected recipient could not be found.',
-  RECIPIENT_ROLE_INVALID: 'The selected recipient is not valid for this transfer.',
+  RECIPIENT_ROLE_INVALID: 'The selected recipient is not valid for this transfer step.',
+  WRONG_NEXT_ROLE: 'The selected recipient is not valid for this transfer step.',
   TRANSFER_ALREADY_ACCEPTED: 'This transfer has already been accepted.',
+  TRANSFER_NOT_ALLOWED: 'Your role is not permitted to initiate transfers.',
   EMAIL_ALREADY_REGISTERED: 'An account with this email already exists.',
   INVALID_CREDENTIALS: 'Incorrect email or password.',
+  ADMIN_REGISTRATION_RESTRICTED: 'Administrator accounts cannot be created via public registration.',
 };
 
 /**
@@ -101,13 +104,16 @@ export function getFriendlyErrorMessage(error: unknown): string {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    // Log the error for debugging as required by Section 84.3
+    // Log the error for debugging
     console.error('[API Error Logger]:', error);
     
-    // Auto-logout on 401 Unauthorized
+    // Auto-logout and redirect to login on 401 Unauthorized
     if (error.response?.status === 401) {
       localStorage.removeItem('ayurverify_token');
-      // In later phases we will trigger auth redirect here
+      // Only redirect if not already on an auth page to avoid loops
+      if (!window.location.pathname.startsWith('/auth/')) {
+        window.location.href = '/auth/login';
+      }
     }
     
     return Promise.reject(error);

@@ -1,7 +1,9 @@
 import os
 import time
+import secrets
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 import torch
 from ultralytics import YOLO
 from fastapi import FastAPI, Depends, HTTPException, status, File, UploadFile, Form
@@ -14,21 +16,32 @@ import pymongo
 from .config import settings
 from .database import db, seed_database
 from .security import hash_password, verify_password, create_access_token, decode_access_token
-from .models import UserRegister, UserLogin, UserResponse, TokenResponse, BatchCreate, BatchVerify, TransferCreate, TransferReject, IssueReport, ExpertDecision
+from .models import RoleEnum, UserRegister, UserLogin, UserResponse, TokenResponse, BatchCreate, BatchVerify, TransferCreate, TransferReject, IssueReport, ExpertDecision
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: Seed database and ensure indexes safely
+    try:
+        seed_database()
+    except Exception as e:
+        print(f"[Lifespan Startup Notice]: {e}")
+    yield
+    # Shutdown logic if any
 
 # Initialize FastAPI App
 app = FastAPI(
     title="AyurVerify API Server",
     description="Secure supply-chain ledger and AI raw material verification backend.",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
-# CORS Middleware Configuration
+# Secure CORS Middleware Configuration using configured origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -37,10 +50,6 @@ upload_dir_path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(
 os.makedirs(upload_dir_path, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=upload_dir_path), name="uploads")
 
-# Startup Seeding Event
-@app.on_event("startup")
-def on_startup():
-    seed_database()
 
 # Bearer token security scheme
 security = HTTPBearer()
@@ -54,7 +63,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Your session has expired or is invalid. Please log in again."
         )
-    
+
     email = payload["sub"]
     user = db["users"].find_one({"email": email})
     if not user:
@@ -62,7 +71,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account no longer exists."
         )
-    
+
     # Convert MongoDB _id to string for model mapping
     user["id"] = str(user["_id"])
     return user
@@ -83,15 +92,22 @@ def get_health():
 @app.post("/api/v1/auth/register", response_model=UserResponse)
 def register_user(req: UserRegister):
     users_collection = db["users"]
-    
+
+    # Prevent unauthorized administrator self-registration
+    if req.role == RoleEnum.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "ADMIN_REGISTRATION_RESTRICTED", "message": "Administrator accounts cannot be created via public registration."}
+        )
+
     # Check email uniqueness
     if users_collection.find_one({"email": req.email}):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "EMAIL_ALREADY_REGISTERED", "message": "An account with this email already exists."}
         )
-        
-    # Generate Unique Participant ID (e.g. COL-0001, WHO-0002)
+
+    # Generate Unique Participant ID (e.g. COL-0001, WHO-0002) with collision prevention
     role_prefixes = {
         "COLLECTOR": "COL",
         "WHOLESALER": "WHO",
@@ -103,7 +119,10 @@ def register_user(req: UserRegister):
     prefix = role_prefixes.get(req.role, "PAR")
     count = users_collection.count_documents({"role": req.role}) + 1
     participant_id = f"{prefix}-{count:04d}"
-    
+    while users_collection.find_one({"participantId": participant_id}):
+        count += 1
+        participant_id = f"{prefix}-{count:04d}"
+
     # Create user document
     user_doc = {
         "participantId": participant_id,
@@ -113,9 +132,9 @@ def register_user(req: UserRegister):
         "role": req.role,
         "organizationName": req.organizationName,
         "location": req.location,
-        "createdAt": datetime.utcnow().isoformat()
+        "createdAt": datetime.now(timezone.utc).isoformat()
     }
-    
+
     users_collection.insert_one(user_doc)
     return UserResponse(
         participantId=participant_id,
@@ -130,15 +149,15 @@ def register_user(req: UserRegister):
 def login_user(req: UserLogin):
     users_collection = db["users"]
     user = users_collection.find_one({"email": req.email})
-    
+
     if not user or not verify_password(req.password, user["hashedPassword"]):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_CREDENTIALS", "message": "Incorrect email or password."}
         )
-        
+
     access_token = create_access_token(data={"sub": user["email"]})
-    
+
     user_res = UserResponse(
         participantId=user["participantId"],
         name=user["name"],
@@ -147,7 +166,7 @@ def login_user(req: UserLogin):
         organizationName=user["organizationName"],
         location=user["location"]
     )
-    
+
     return TokenResponse(
         accessToken=access_token,
         tokenType="bearer",
@@ -184,7 +203,7 @@ def get_material(materialId: str, current_user: dict = Depends(get_current_user)
     return m
 
 # ==========================================
-# 3. AI Prediction Placeholder (YOLOv8 Hook Setup)
+# 3. AI Prediction Pipeline & History
 # ==========================================
 # Lazy-loaded YOLOv8n detector model helper
 _yolo_model = None
@@ -193,44 +212,76 @@ def get_yolo_model():
     global _yolo_model
     if _yolo_model is None:
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-        candidate_weights = [
+        # Allow environment override first if provided
+        candidate_weights = []
+        if settings.YOLO_WEIGHTS_PATH:
+            candidate_weights.append(os.path.abspath(settings.YOLO_WEIGHTS_PATH))
+            candidate_weights.append(os.path.join(project_root, settings.YOLO_WEIGHTS_PATH))
+
+        candidate_weights.extend([
             os.path.join(project_root, "runs", "ayurverify_class01_exp2", "weights", "best.pt"),
             os.path.join(project_root, "runs", "ayurverify_yolov8n", "weights", "best.pt"),
             os.path.join(project_root, "runs", "mpbd18_smoke_test", "weights", "best.pt"),
             os.path.join(project_root, "runs", "detect_smoke_test", "weights", "best.pt"),
             os.path.join(project_root, "yolov8n.pt"),
-        ]
+        ])
         weights_path = next((path for path in candidate_weights if os.path.exists(path)), "yolov8n.pt")
         _yolo_model = YOLO(weights_path)
     return _yolo_model
 
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
 @app.post("/api/v1/predictions")
-def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
-    # Validate MIME type and file limit parameters (Section 90.1)
-    if not image.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Only raw image file uploads are supported.")
-        
-    # Safe prediction ID setup
-    identification_id = f"ID-2026-{int(time.time() * 1000) % 100000:05d}"
-    
+async def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    # Validate MIME type
+    if not image.content_type or not image.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Only raw image file uploads (JPEG, PNG, WebP) are supported.")
+
+    # Validate extension whitelist
+    file_ext = os.path.splitext(image.filename or "")[1].lower()
+    if file_ext not in ALLOWED_IMAGE_EXTENSIONS:
+        # Fallback to .jpg if content-type is jpeg
+        if image.content_type in ["image/jpeg", "image/jpg"]:
+            file_ext = ".jpg"
+        elif image.content_type == "image/png":
+            file_ext = ".png"
+        elif image.content_type == "image/webp":
+            file_ext = ".webp"
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported image format. Allowed extensions: .jpg, .jpeg, .png, .webp")
+
+    # Read image contents with size limit
+    content = await image.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(content) > settings.MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Image file exceeds maximum permitted size of {settings.MAX_UPLOAD_SIZE_MB} MB."
+        )
+
+    # Safe collision-free prediction ID setup
+    identification_id = f"ID-2026-{secrets.token_hex(3).upper()}"
+
     # Save image file to uploads folder
     upload_dir_path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uploads"))
     os.makedirs(upload_dir_path, exist_ok=True)
-    
-    file_ext = os.path.splitext(image.filename)[1]
+
     safe_filename = f"{identification_id}{file_ext}"
     dest_path = os.path.join(upload_dir_path, safe_filename)
-    
+
     try:
         with open(dest_path, "wb") as f:
-            f.write(image.file.read())
+            f.write(content)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save uploaded image: {str(e)}")
-        
-    # Read image to get dimensions
+
+    # Read image to get dimensions and validate image integrity
     try:
         import cv2
     except ImportError as exc:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
         raise HTTPException(
             status_code=500,
             detail="OpenCV is not installed. Install backend requirements and restart the API server."
@@ -240,10 +291,10 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
     if img is None:
         if os.path.exists(dest_path):
             os.remove(dest_path)
-        raise HTTPException(status_code=400, detail="Uploaded file is not a valid readable image.")
-        
+        raise HTTPException(status_code=400, detail="Uploaded file is corrupt or not a readable image format.")
+
     img_h, img_w = img.shape[:2]
-    
+
     # Run YOLOv8n inference
     device = "cuda" if torch.cuda.is_available() else "cpu"
     try:
@@ -255,12 +306,12 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
         if os.path.exists(dest_path):
             os.remove(dest_path)
         raise HTTPException(status_code=500, detail=f"Model inference failed: {str(e)}")
-        
+
     # Parse YOLO boxes with dynamic fallback class map
     detections = []
     class_names = {0: "Aloevera", 1: "Amla"}
     model_names = model.names if hasattr(model, 'names') and model.names else {}
-    
+
     if results and len(results[0].boxes) > 0:
         for box in results[0].boxes:
             cls_id = int(box.cls[0].item())
@@ -268,7 +319,7 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
             material_name = model_names.get(cls_id, class_names.get(cls_id, f"Material_{cls_id}"))
             xyxy = box.xyxy[0].tolist()
             x1, y1, x2, y2 = map(int, xyxy)
-            
+
             # Map class name (skip other classes for prototype)
             if cls_id in class_names:
                 detections.append({
@@ -288,12 +339,17 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
                         "y2": round(y2 / img_h, 4)
                     }
                 })
-                
+
     # Sort detections by confidence descending
     detections = sorted(detections, key=lambda x: x["confidence"], reverse=True)
-    
-    # Handle "no detections"
+
+    # Handle "no detections": clean up temporary image to prevent storage leak
     if not detections:
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
         response = {
             "success": True,
             "detections": [],
@@ -302,15 +358,15 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
             "device": device
         }
         return response
-        
+
     # Primary detection details
     primary_det = detections[0]
     class_name = primary_det["class_name"]
     best_confidence = primary_det["confidence"]
-    
+
     # Look up matching material in MongoDB
     material_rec = db["materials"].find_one({"materialName": {"$regex": f"^{class_name}$", "$options": "i"}})
-    
+
     prediction_result = {
         "success": True,
         "detections": detections,
@@ -328,15 +384,40 @@ def predict_crop(image: UploadFile = File(...), current_user: dict = Depends(get
         "riskLevel": "LOW" if best_confidence > 0.7 else "MEDIUM",
         "status": "AI_IDENTIFIED",
         "imageQuality": "GOOD",
-        "createdAt": datetime.utcnow().isoformat()
+        "createdAt": datetime.now(timezone.utc).isoformat()
     }
-    
-    # Save identification record
-    db["identifications"].insert_one(prediction_result.copy())
-    
+
+    # Save identification record with failure cleanup
+    try:
+        db["identifications"].insert_one(prediction_result.copy())
+    except Exception as e:
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+        raise HTTPException(status_code=500, detail="Database persistence failed for identification record.")
+
     # Map _id object to string
     prediction_result["_id"] = str(prediction_result.get("_id", ""))
     return prediction_result
+
+@app.get("/api/v1/predictions/history")
+def get_prediction_history(current_user: dict = Depends(get_current_user), limit: int = 50):
+    """Retrieves previous crop identification records scoped to the authenticated user."""
+    participant_id = current_user.get("participantId")
+    query = {"userId": participant_id} if current_user.get("role") != "ADMIN" else {}
+
+    records = list(
+        db["identifications"]
+        .find(query)
+        .sort("createdAt", pymongo.DESCENDING)
+        .limit(max(1, min(limit, 100)))
+    )
+    for r in records:
+        r["_id"] = str(r["_id"])
+    return records
+
 
 # ==========================================
 # 4. Batches Routes
@@ -346,23 +427,26 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
     # Role gate: Only Collectors can initiate batches
     if current_user["role"] != "COLLECTOR":
         raise HTTPException(status_code=403, detail="Only Collector participants can register new batches.")
-        
+
     # Check identification eligibility
     ident = db["identifications"].find_one({"identificationId": req.identificationId})
     if not ident:
         raise HTTPException(status_code=404, detail="Crop identification record not found.")
-        
+
     # Check if batch was already registered
     existing = db["batches"].find_one({"identificationId": req.identificationId})
     if existing:
         raise HTTPException(status_code=400, detail="A digital passport batch has already been created for this crop identification.")
-        
-    # Generate official Batch ID (e.g. AYV-2026-00042)
+
+    # Generate official Batch ID (e.g. AYV-2026-00042) with collision prevention
     count = db["batches"].count_documents({}) + 1
     batch_id = f"AYV-2026-{count:05d}"
-    
-    now_str = datetime.utcnow().isoformat()
-    
+    while db["batches"].find_one({"batchId": batch_id}):
+        count += 1
+        batch_id = f"AYV-2026-{count:05d}"
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
     # Setup timeline history log
     initial_history = [
         {
@@ -375,7 +459,7 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
             "detail": f"Batch initialized at {req.sourceLocation} by Collector {current_user['name']} ({current_user['organizationName']})."
         }
     ]
-    
+
     initial_verification = [
         {
             "verifiedBy": current_user["participantId"],
@@ -392,7 +476,7 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
             "comments": "Initial collector registration & AI species verification."
         }
     ]
-    
+
     batch_doc = {
         "batchId": batch_id,
         "identificationId": req.identificationId,
@@ -407,7 +491,7 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
         "history": initial_history,
         "verificationRecords": initial_verification
     }
-    
+
     db["batches"].insert_one(batch_doc)
     batch_doc["_id"] = str(batch_doc["_id"])
     return batch_doc
@@ -415,14 +499,15 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
 @app.get("/api/v1/batches")
 def get_user_batches(current_user: dict = Depends(get_current_user)):
     participant_id = current_user["participantId"]
-    # Query batches where user is current owner or creator
-    batches = list(db["batches"].find({
+    # Query batches where user is current owner or creator (or all batches for admin audit)
+    query = {} if current_user.get("role") == "ADMIN" else {
         "$or": [
             {"currentOwner": participant_id},
             {"createdBy": participant_id}
         ]
-    }).sort("createdAt", pymongo.DESCENDING))
-    
+    }
+    batches = list(db["batches"].find(query).sort("createdAt", pymongo.DESCENDING))
+
     for b in batches:
         b["_id"] = str(b["_id"])
         mat = db["materials"].find_one({"materialId": b["materialId"]})
@@ -432,13 +517,13 @@ def get_user_batches(current_user: dict = Depends(get_current_user)):
         else:
             b["material"] = b.get("material", "Unknown Material")
             b["scientificName"] = b.get("scientificName", "Unknown Taxonomy")
-            
+
         owner_user = db["users"].find_one({"participantId": b["currentOwner"]})
         if owner_user:
             b["currentOwnerName"] = f"{owner_user['organizationName']} ({b['currentOwner']})"
         else:
             b["currentOwnerName"] = b["currentOwner"]
-            
+
     return batches
 
 @app.get("/api/v1/batches/{batchId}")
@@ -446,17 +531,17 @@ def get_batch_passport(batchId: str, current_user: dict = Depends(get_current_us
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Material batch passport not found.")
-        
+
     batch["_id"] = str(batch["_id"])
-    
+
     mat = db["materials"].find_one({"materialId": batch["materialId"]})
     ident = db["identifications"].find_one({"identificationId": batch["identificationId"]})
     if ident:
         ident["_id"] = str(ident["_id"])
-        
+
     creator = db["users"].find_one({"participantId": batch["createdBy"]})
     owner = db["users"].find_one({"participantId": batch["currentOwner"]})
-    
+
     return {
         "batchId": batch["batchId"],
         "identificationId": batch["identificationId"],
@@ -499,12 +584,12 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
-        
+
     # Check custody
     if batch["currentOwner"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You can only verify batches currently under your custody.")
-        
-    now_str = datetime.utcnow().isoformat()
+
+    now_str = datetime.now(timezone.utc).isoformat()
     verification_record = {
         "verifiedBy": current_user["participantId"],
         "actorName": current_user["name"],
@@ -519,7 +604,7 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
         },
         "comments": req.comments or ""
     }
-    
+
     verification_event = {
         "type": "BATCH_VERIFIED",
         "actor": current_user["participantId"],
@@ -529,9 +614,9 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
         "location": current_user["location"],
         "detail": f"Physical packaging inspected by {current_user['name']} ({current_user['role']} at {current_user['organizationName']}). Checks - Visual: {'PASS' if req.visualIntegrity else 'FAIL'}, Weight: {'PASS' if req.weightMatch else 'FAIL'}, Seals: {'PASS' if req.sealCheck else 'FAIL'}. Comments: {req.comments or 'None'}."
     }
-    
+
     next_status = "COMPLETED" if current_user["role"] == "MANUFACTURER" else "VERIFIED"
-    
+
     db["batches"].update_one(
         {"batchId": batchId},
         {
@@ -559,7 +644,7 @@ def search_participants(q: Optional[str] = "", role: Optional[str] = "", current
             {"organizationName": {"$regex": q.strip(), "$options": "i"}},
             {"name": {"$regex": q.strip(), "$options": "i"}}
         ]
-    
+
     results = users_collection.find(query_filter).limit(20)
     safe_results = []
     for user in results:
@@ -582,23 +667,23 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
-        
+
     # Verify ownership
     if batch["currentOwner"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail={"code": "BATCH_NOT_OWNED", "message": "You do not own this batch."})
-        
+
     # Check if transferable (READY_FOR_TRANSFER or VERIFIED)
     if batch["status"] not in ["READY_FOR_TRANSFER", "VERIFIED"]:
         raise HTTPException(
             status_code=400,
             detail={"code": "BATCH_NOT_TRANSFERABLE", "message": f"Batch status is {batch['status']}. Only ready/verified batches can be transferred."}
         )
-        
+
     # Verify recipient exists
     recipient = db["users"].find_one({"participantId": req.recipientId})
     if not recipient:
         raise HTTPException(status_code=404, detail={"code": "RECIPIENT_NOT_FOUND", "message": "The selected recipient participant does not exist."})
-        
+
     # Enforce strict supply-chain order: Collector -> Wholesaler -> Distributor -> Manufacturer
     SUPPLY_CHAIN_NEXT_ROLE = {
         "COLLECTOR": "WHOLESALER",
@@ -616,11 +701,15 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
                 "message": f"Supply-chain order requires transfer to the next role ({expected_next_role}). You selected {recipient['role']} ({req.recipientId})."
             }
         )
-        
-    # Create transfer transaction
-    transfer_id = f"TRF-{int(time.time() * 1000) % 100000:05d}"
-    now_str = datetime.utcnow().isoformat()
-    
+
+    # Create collision-free transfer transaction
+    rand_suffix = secrets.token_hex(3).upper()
+    transfer_id = f"TRF-2026-{rand_suffix}"
+    while db["transfers"].find_one({"transferId": transfer_id}):
+        rand_suffix = secrets.token_hex(3).upper()
+        transfer_id = f"TRF-2026-{rand_suffix}"
+    now_str = datetime.now(timezone.utc).isoformat()
+
     transfer_doc = {
         "transferId": transfer_id,
         "batchId": batchId,
@@ -630,7 +719,7 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
         "status": "PENDING",
         "createdAt": now_str
     }
-    
+
     # Timeline Handoff update
     timeline_event = {
         "type": "TRANSFER_REQUESTED",
@@ -641,7 +730,7 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
         "location": current_user["location"],
         "detail": f"Transfer initiated to {recipient['organizationName']} ({req.recipientId}). Note: {req.note or 'None'}."
     }
-    
+
     db["transfers"].insert_one(transfer_doc)
     db["batches"].update_one(
         {"batchId": batchId},
@@ -654,7 +743,7 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
             "$push": {"history": timeline_event}
         }
     )
-    
+
     return {"message": "Handoff transfer request successfully dispatched.", "transferId": transfer_id}
 
 @app.get("/api/v1/transfers/incoming")
@@ -663,7 +752,7 @@ def get_incoming_transfers(current_user: dict = Depends(get_current_user)):
         "recipientId": current_user["participantId"],
         "status": "PENDING"
     }))
-    
+
     detailed_requests = []
     for t in transfers:
         # Load batch details
@@ -694,21 +783,21 @@ def accept_handoff_transfer(transferId: str, current_user: dict = Depends(get_cu
     transfer = db["transfers"].find_one({"transferId": transferId})
     if not transfer:
         raise HTTPException(status_code=404, detail="Handoff request transaction not found.")
-        
+
     if transfer["status"] != "PENDING":
         raise HTTPException(status_code=400, detail={"code": "TRANSFER_ALREADY_ACCEPTED", "message": "This transfer is no longer pending."})
-        
+
     if transfer["recipientId"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You do not have permission to accept this handoff.")
-        
-    now_str = datetime.utcnow().isoformat()
-    
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
     # Update transfer status
     db["transfers"].update_one(
         {"transferId": transferId},
         {"$set": {"status": "ACCEPTED", "completedAt": now_str}}
     )
-    
+
     # Update batch owner
     timeline_event = {
         "type": "TRANSFER_ACCEPTED",
@@ -719,7 +808,7 @@ def accept_handoff_transfer(transferId: str, current_user: dict = Depends(get_cu
         "location": current_user["location"],
         "detail": f"Handoff accepted by {current_user['organizationName']} ({current_user['participantId']}). Custody transferred."
     }
-    
+
     db["batches"].update_one(
         {"batchId": transfer["batchId"]},
         {
@@ -738,21 +827,21 @@ def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: 
     transfer = db["transfers"].find_one({"transferId": transferId})
     if not transfer:
         raise HTTPException(status_code=404, detail="Handoff request transaction not found.")
-        
+
     if transfer["status"] != "PENDING":
         raise HTTPException(status_code=400, detail="This transfer is no longer pending.")
-        
+
     if transfer["recipientId"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You do not have permission to reject this handoff.")
-        
-    now_str = datetime.utcnow().isoformat()
-    
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
     # Update transfer status
     db["transfers"].update_one(
         {"transferId": transferId},
         {"$set": {"status": "REJECTED", "completedAt": now_str, "rejectionReason": req.reason}}
     )
-    
+
     # Mark batch as rejected, log rejection reason
     timeline_event = {
         "type": "TRANSFER_REJECTED",
@@ -763,7 +852,7 @@ def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: 
         "location": current_user["location"],
         "detail": f"Handoff rejected by {current_user['organizationName']} ({current_user['participantId']}). Reason: {req.reason}"
     }
-    
+
     db["batches"].update_one(
         {"batchId": transfer["batchId"]},
         {
@@ -782,10 +871,10 @@ def get_public_batch_passport(batchId: str):
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Requested batch ID not found on public index ledger.")
-        
+
     # Fetch safe metadata details only (Section 85.3)
     mat = db["materials"].find_one({"materialId": batch["materialId"]})
-    
+
     # Filter timeline events to only show public safe participant information
     public_timeline = []
     for step in batch["history"]:
@@ -794,7 +883,7 @@ def get_public_batch_passport(batchId: str):
             "id": step["actor"],
             "date": step["date"].split("T")[0]
         })
-        
+
     return {
         "batchId": batch["batchId"],
         "materialName": mat["materialName"] if mat else "Unknown Material",
@@ -811,23 +900,23 @@ def get_public_batch_passport(batchId: str):
 @app.get("/api/v1/dashboard/summary")
 def get_dashboard_summary(current_user: dict = Depends(get_current_user)):
     participant_id = current_user["participantId"]
-    
+
     if current_user["role"] == "COLLECTOR":
         total_identifications = db["identifications"].count_documents({"userId": participant_id})
         total_batches = db["batches"].count_documents({"createdBy": participant_id})
-        
+
         # Transfers sent that are pending
         pending_transfers = db["transfers"].count_documents({
             "senderId": participant_id,
             "status": "PENDING"
         })
-        
+
         # Transfers rejected
         rejected_transfers = db["transfers"].count_documents({
             "senderId": participant_id,
             "status": "REJECTED"
         })
-        
+
         return {
             "totalIdentifications": total_identifications,
             "totalBatches": total_batches,
@@ -845,19 +934,19 @@ def get_dashboard_summary(current_user: dict = Depends(get_current_user)):
             "recipientId": participant_id,
             "status": "PENDING"
         })
-        
+
         received_batches = db["batches"].count_documents({"currentOwner": participant_id})
-        
+
         pending_verification = db["batches"].count_documents({
             "currentOwner": participant_id,
             "status": "TRANSFER_ACCEPTED" # Handoff finished, pending check
         })
-        
+
         outgoing_transfers = db["transfers"].count_documents({
             "senderId": participant_id,
             "status": "PENDING"
         })
-        
+
         return {
             "incomingTransfers": incoming_transfers,
             "receivedBatches": received_batches,
@@ -873,12 +962,12 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
-        
-    now_str = datetime.utcnow().isoformat()
-    
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
     if current_user["role"] in ["COLLECTOR", "EXPERT"]:
         raise HTTPException(status_code=403, detail="Only supply chain custodians can report identification issues.")
-        
+
     timeline_event = {
         "type": "ISSUE_REPORTED",
         "actor": current_user["participantId"],
@@ -888,7 +977,7 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
         "location": current_user["location"],
         "detail": f"Identification issue reported by {current_user['name']} ({current_user['role']}). Reason: {req.reason}. Description: {req.description}."
     }
-    
+
     db["batches"].update_one(
         {"batchId": batchId},
         {
@@ -912,7 +1001,7 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
 def get_expert_reviews(current_user: dict = Depends(get_current_user)):
     if current_user["role"] not in ["EXPERT", "ADMIN"]:
         raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
-        
+
     batches = list(db["batches"].find({"status": "PENDING_EXPERT_REVIEW"}))
     detailed_reviews = []
     for b in batches:
@@ -921,7 +1010,7 @@ def get_expert_reviews(current_user: dict = Depends(get_current_user)):
         ident = db["identifications"].find_one({"identificationId": b["identificationId"]})
         if ident:
             ident["_id"] = str(ident["_id"])
-            
+
         detailed_reviews.append({
             "batchId": b["batchId"],
             "materialName": mat["materialName"] if mat else "Unknown Material",
@@ -937,17 +1026,17 @@ def get_expert_reviews(current_user: dict = Depends(get_current_user)):
 def get_expert_review_detail(batchId: str, current_user: dict = Depends(get_current_user)):
     if current_user["role"] not in ["EXPERT", "ADMIN"]:
         raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
-        
+
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
-        
+
     batch["_id"] = str(batch["_id"])
     mat = db["materials"].find_one({"materialId": batch["materialId"]})
     ident = db["identifications"].find_one({"identificationId": batch["identificationId"]})
     if ident:
         ident["_id"] = str(ident["_id"])
-        
+
     return {
         "batchId": batch["batchId"],
         "createdBy": batch["createdBy"],
@@ -971,13 +1060,13 @@ def get_expert_review_detail(batchId: str, current_user: dict = Depends(get_curr
 def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict = Depends(get_current_user)):
     if current_user["role"] not in ["EXPERT", "ADMIN"]:
         raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
-        
+
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
-        
-    now_str = datetime.utcnow().isoformat()
-    
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
     if req.decision == "APPROVE":
         next_status = "VERIFIED"
         timeline_event = {
@@ -1000,7 +1089,7 @@ def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict
             "location": current_user["location"],
             "detail": f"Botanical identification issue reviewed and REJECTED by Expert {current_user['name']}. Reason: {req.notes or 'None'}."
         }
-        
+
     db["batches"].update_one(
         {"batchId": batchId},
         {
@@ -1009,3 +1098,38 @@ def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict
         }
     )
     return {"message": f"Expert review decision ({req.decision}) recorded successfully.", "status": next_status}
+
+# ==========================================
+# 10. Administrator APIs
+# ==========================================
+@app.get("/api/v1/admin/summary")
+def get_admin_summary(current_user: dict = Depends(get_current_user)):
+    """Provides empirical system metrics to the administrator workspace."""
+    if current_user["role"] != "ADMIN":
+        raise HTTPException(status_code=403, detail="Access denied. Administrator privileges required.")
+
+    total_users = db["users"].count_documents({})
+    total_batches = db["batches"].count_documents({})
+    total_inferences = db["identifications"].count_documents({})
+    pending_reviews = db["batches"].count_documents({"status": "PENDING_EXPERT_REVIEW"})
+    total_transfers = db["transfers"].count_documents({})
+
+    return {
+        "registeredParticipants": total_users,
+        "activeBatches": total_batches,
+        "totalInferences": total_inferences,
+        "pendingReviews": pending_reviews,
+        "totalTransfers": total_transfers,
+        "systemHealth": "OPERATIONAL"
+    }
+
+@app.get("/api/v1/admin/users")
+def get_admin_users(current_user: dict = Depends(get_current_user)):
+    """Lists registered network participants for administrator audit."""
+    if current_user["role"] != "ADMIN":
+        raise HTTPException(status_code=403, detail="Access denied. Administrator privileges required.")
+
+    users = list(db["users"].find({}, {"hashedPassword": 0}).limit(100))
+    for u in users:
+        u["_id"] = str(u["_id"])
+    return users

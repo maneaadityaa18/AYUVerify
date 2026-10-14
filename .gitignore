@@ -13,11 +13,13 @@ __pycache__/
 .venv/
 venv/
 env/
+backend/.venv/
 
 # =========================
-# Node
+# Node & Frontend Build
 # =========================
 node_modules/
+dist/
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
@@ -27,15 +29,23 @@ pnpm-debug.log*
 # =========================
 .env
 .env.*
+backend/.env
 !.env.example
 
 # =========================
-# Large datasets
+# Runtime uploads
+# =========================
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# =========================
+# Datasets & Training
 # =========================
 dataset/raw/
 dataset/poc/
 dataset/processed/
 dataset/manual_review/
+dataset/yolo_3class_training/
 
 # MPBD-18 source / large dataset
 MPBD-18/
@@ -52,8 +62,11 @@ runs/
 wandb/
 mlruns/
 
-# Model weights
-*.pt
+# Explicitly keep active production model weights
+!runs/ayurverify_class01_exp2/weights/best.pt
+!runs/ayurverify_yolov8n/weights/best.pt
+
+# Model weights generic rules
 *.onnx
 *.engine
 *.pth
