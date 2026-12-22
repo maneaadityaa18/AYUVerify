@@ -195,6 +195,7 @@ export const BatchDetails: React.FC = () => {
   const showTransferButton = isOwner && (passport?.status === 'VERIFIED' || passport?.status === 'READY_FOR_TRANSFER');
 
   const showReportIssueButton =
+    isOwner &&
     user?.role !== 'COLLECTOR' &&
     user?.role !== 'EXPERT' &&
     user?.role !== 'ADMIN' &&
@@ -311,6 +312,15 @@ export const BatchDetails: React.FC = () => {
 
             {/* Grid stats */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 text-xs text-slate-600">
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
+                  Verification Status
+                </span>
+                <span className="font-semibold text-slate-800">
+                  {passport.verificationStatus || passport.status.replace(/_/g, ' ')}
+                </span>
+              </div>
+
               <div className="flex flex-col gap-1">
                 <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
                   Material ID

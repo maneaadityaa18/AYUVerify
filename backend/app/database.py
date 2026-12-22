@@ -7,42 +7,158 @@ client = pymongo.MongoClient(settings.MONGODB_URI, serverSelectionTimeoutMS=3000
 db = client[settings.DATABASE_NAME]
 
 def setup_indexes():
-    """Configures performance and uniqueness indexes safely across collections."""
-    try:
-        # Users
-        db["users"].create_index("email", unique=True)
-        db["users"].create_index("participantId", unique=True)
+    """Configures lookup and uniqueness indexes required by the API."""
+    db["users"].create_index("email", unique=True)
+    db["users"].create_index("participantId", unique=True)
 
-        # Materials
-        db["materials"].create_index("materialId", unique=True)
-        db["materials"].create_index("materialName")
+    db["materials"].create_index("materialId", unique=True)
+    db["materials"].create_index("materialName")
 
-        # Identifications
-        db["identifications"].create_index("identificationId", unique=True)
-        db["identifications"].create_index("userId")
-        db["identifications"].create_index("createdAt")
+    db["identifications"].create_index("identificationId", unique=True)
+    db["identifications"].create_index("userId")
+    db["identifications"].create_index("createdAt")
 
-        # Batches
-        db["batches"].create_index("batchId", unique=True)
-        db["batches"].create_index("identificationId")
-        db["batches"].create_index("createdBy")
-        db["batches"].create_index("currentOwner")
-        db["batches"].create_index("status")
+    batches = db["batches"]
+    duplicate_identification = next(
+        batches.aggregate([
+            {"$group": {"_id": "$identificationId", "count": {"$sum": 1}}},
+            {"$match": {"count": {"$gt": 1}}},
+            {"$limit": 1},
+        ]),
+        None,
+    )
+    if duplicate_identification:
+        raise RuntimeError(
+            "Cannot enforce one batch per identification: duplicate identificationId "
+            f"{duplicate_identification['_id']} exists in MongoDB."
+        )
 
-        # Transfers
-        db["transfers"].create_index("transferId", unique=True)
-        db["transfers"].create_index("batchId")
-        db["transfers"].create_index("recipientId")
-        db["transfers"].create_index("senderId")
-        db["transfers"].create_index("status")
-    except Exception as e:
-        print(f"[Database]: Index setup notice (offline or existing): {e}")
+    identification_indexes = [
+        index for index in batches.list_indexes()
+        if list(index["key"].items()) == [("identificationId", 1)]
+    ]
+    for index in identification_indexes:
+        if not index.get("unique"):
+            batches.drop_index(index["name"])
+    if not any(index.get("unique") for index in identification_indexes):
+        batches.create_index("identificationId", unique=True, name="identificationId_unique")
+    batches.create_index("batchId", unique=True)
+    batches.create_index("createdBy")
+    batches.create_index("currentOwner")
+    batches.create_index("journeyParticipants")
+    batches.create_index("status")
+
+    db["transfers"].create_index("transferId", unique=True)
+    db["transfers"].create_index("batchId")
+    db["transfers"].create_index("recipientId")
+    db["transfers"].create_index("senderId")
+    db["transfers"].create_index("status")
+
+def repair_duplicate_participant_ids():
+    """Repair legacy duplicate participant IDs before creating a unique index."""
+    role_prefixes = {
+        "COLLECTOR": "COL",
+        "WHOLESALER": "WHO",
+        "DISTRIBUTOR": "DIS",
+        "MANUFACTURER": "MAN",
+        "EXPERT": "EXP",
+        "ADMIN": "ADM",
+    }
+
+    users = db["users"]
+    participant_ids = {}
+    repaired = 0
+
+    for user in users.find({}, {"participantId": 1, "role": 1}).sort("_id", pymongo.ASCENDING):
+        participant_id = user.get("participantId")
+        if not participant_id:
+            continue
+
+        participant_ids.setdefault(participant_id, [])
+        participant_ids[participant_id].append(user["_id"])
+
+    for participant_id, duplicate_ids in participant_ids.items():
+        if len(duplicate_ids) < 2:
+            continue
+
+        for duplicate_id in duplicate_ids[1:]:
+            duplicate_user = users.find_one({"_id": duplicate_id})
+            role = duplicate_user.get("role", "") if duplicate_user else ""
+            prefix = role_prefixes.get(role, "PAR")
+            count = users.count_documents({"role": role}) + 1
+            new_participant_id = f"{prefix}-{count:04d}"
+
+            while users.find_one({"participantId": new_participant_id}):
+                count += 1
+                new_participant_id = f"{prefix}-{count:04d}"
+
+            users.update_one(
+                {"_id": duplicate_id},
+                {"$set": {"participantId": new_participant_id}},
+            )
+            repaired += 1
+
+    if repaired:
+        print(f"[Database Repair]: Reassigned {repaired} duplicate participant ID(s).")
+
+def migrate_supply_chain_records():
+    """Backfills custody aliases and recipient data for pre-workflow batches."""
+    batches = db["batches"]
+    transfers = db["transfers"]
+
+    for batch in batches.find():
+        participant_ids = [batch.get("createdBy"), batch.get("currentOwner")]
+        batch_transfers = list(
+            transfers.find({"batchId": batch.get("batchId")}).sort("createdAt", pymongo.ASCENDING)
+        )
+        for transfer in batch_transfers:
+            sender = db["users"].find_one({"participantId": transfer.get("senderId")})
+            recipient = db["users"].find_one({"participantId": transfer.get("recipientId")})
+            if sender and not transfer.get("senderRole"):
+                transfers.update_one(
+                    {"_id": transfer["_id"]},
+                    {"$set": {"senderRole": sender["role"]}},
+                )
+                transfer["senderRole"] = sender["role"]
+            if recipient and not transfer.get("recipientRole"):
+                transfers.update_one(
+                    {"_id": transfer["_id"]},
+                    {"$set": {"recipientRole": recipient["role"]}},
+                )
+                transfer["recipientRole"] = recipient["role"]
+            participant_ids.extend([transfer.get("senderId"), transfer.get("recipientId")])
+
+        updates = {
+            "currentOwnerId": batch.get("currentOwner"),
+            "journeyParticipants": [value for value in dict.fromkeys(participant_ids) if value],
+        }
+        pending = [
+            transfer for transfer in batch_transfers
+            if transfer.get("status") == "PENDING"
+            and transfer.get("senderId") == batch.get("currentOwner")
+            and transfer.get("recipientId") == batch.get("transferredTo")
+        ]
+        if batch.get("status") == "TRANSFER_PENDING" and not batch.get("pendingTransfer") and len(pending) == 1:
+            transfer = pending[0]
+            updates["pendingTransfer"] = {
+                "transferId": transfer["transferId"],
+                "senderId": transfer["senderId"],
+                "recipientId": transfer["recipientId"],
+                "recipientRole": transfer.get("recipientRole"),
+                "createdAt": transfer.get("createdAt"),
+            }
+
+        batches.update_one(
+            {"_id": batch["_id"]},
+            {"$set": updates},
+        )
 
 def seed_database():
     """
     Seeds initial botanical knowledge records and default supply-chain test users
     into the database idempotently WITHOUT deleting existing or custom records.
     """
+    repair_duplicate_participant_ids()
     setup_indexes()
     materials_collection = db["materials"]
 
@@ -152,3 +268,5 @@ def seed_database():
             }
             users_collection.insert_one(user_doc)
             print(f"[Database Seeding]: Created test user {u['email']} ({u['role']}).")
+
+    migrate_supply_chain_records()

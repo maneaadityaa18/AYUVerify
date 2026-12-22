@@ -19,9 +19,29 @@ interface TransferRequest {
   scientificName: string;
   fromId: string;
   fromOrg: string;
-  confidence: number;
+  fromName: string;
+  fromRole: string;
+  confidence: number | null;
   riskLevel: 'LOW' | 'MEDIUM' | 'HIGH';
   date: string;
+  sourceLocation: string;
+  collectorInfo: {
+    name: string;
+    participantId: string;
+    organizationName: string;
+    location: string;
+  } | null;
+  identification: {
+    imageUrl?: string;
+    material?: { name?: string; scientificName?: string };
+  };
+  verificationRecords: Array<{
+    actorName: string;
+    actorRole: string;
+    decision?: string;
+    remarks?: string;
+    date: string;
+  }>;
 }
 
 export const Incoming: React.FC = () => {
@@ -30,13 +50,16 @@ export const Incoming: React.FC = () => {
   const queryClient = useQueryClient();
 
   // Dialog State
+  const [isAcceptModalOpen, setIsAcceptModalOpen] = useState(false);
   const [isRejectModalOpen, setIsRejectModalOpen] = useState(false);
   const [selectedRequest, setSelectedRequest] = useState<TransferRequest | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [acceptRemarks, setAcceptRemarks] = useState('');
+  const [checks, setChecks] = useState({ visualIntegrity: false, weightMatch: false, sealCheck: false });
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   // Query: Get incoming handoff requests
-  const { data: requests = [], isLoading } = useQuery<TransferRequest[]>({
+  const { data: requests = [], isLoading, isError, refetch } = useQuery<TransferRequest[]>({
     queryKey: ['incomingTransfers'],
     queryFn: () => transferService.getIncomingTransfers(),
     refetchInterval: 8000,
@@ -44,13 +67,19 @@ export const Incoming: React.FC = () => {
 
   // Mutation: Accept transfer request
   const acceptMutation = useMutation({
-    mutationFn: (transferId: string) => transferService.acceptTransfer(transferId),
-    onSuccess: (_, transferId) => {
+    mutationFn: ({ transferId, verification }: {
+      transferId: string;
+      verification: { visualIntegrity: boolean; weightMatch: boolean; sealCheck: boolean; remarks: string };
+    }) => transferService.acceptTransfer(transferId, verification),
+    onSuccess: (_, { transferId }) => {
       // Find the associated request to get the batchId
       const req = requests.find((r) => r.transferId === transferId);
+      setIsAcceptModalOpen(false);
+      setSelectedRequest(null);
       queryClient.invalidateQueries({ queryKey: ['incomingTransfers'] });
       queryClient.invalidateQueries({ queryKey: ['batches'] });
       queryClient.invalidateQueries({ queryKey: ['dashboardSummary'] });
+      queryClient.invalidateQueries({ queryKey: ['batch', req?.batchId] });
       showToast(`Handoff accepted successfully!`, 'success');
       if (req) {
         navigate(`/app/batches/${req.batchId}`);
@@ -70,6 +99,7 @@ export const Incoming: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['incomingTransfers'] });
       queryClient.invalidateQueries({ queryKey: ['batches'] });
       queryClient.invalidateQueries({ queryKey: ['dashboardSummary'] });
+      queryClient.invalidateQueries({ queryKey: ['batch', selectedRequest?.batchId] });
       showToast(`Handoff transfer request rejected.`, 'warning');
       setIsRejectModalOpen(false);
       setSelectedRequest(null);
@@ -80,8 +110,29 @@ export const Incoming: React.FC = () => {
     }
   });
 
-  const handleAccept = (req: TransferRequest) => {
-    acceptMutation.mutate(req.transferId);
+  const handleAcceptClick = (req: TransferRequest) => {
+    setSelectedRequest(req);
+    setAcceptRemarks('');
+    setChecks({ visualIntegrity: false, weightMatch: false, sealCheck: false });
+    setErrors({});
+    setIsAcceptModalOpen(true);
+  };
+
+  const handleAcceptSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRequest) return;
+    if (!checks.visualIntegrity || !checks.weightMatch || !checks.sealCheck) {
+      setErrors({ checks: 'Confirm all physical checks before accepting. If any check fails, reject the transfer.' });
+      return;
+    }
+    if (acceptRemarks.trim().length < 5) {
+      setErrors({ remarks: 'Please enter verification remarks (minimum 5 characters).' });
+      return;
+    }
+    acceptMutation.mutate({
+      transferId: selectedRequest.transferId,
+      verification: { ...checks, remarks: acceptRemarks.trim() },
+    });
   };
 
   const handleRejectClick = (req: TransferRequest) => {
@@ -125,6 +176,17 @@ export const Incoming: React.FC = () => {
     );
   }
 
+  if (isError) {
+    return (
+      <PageContainer title="Incoming Handoff Requests" description="Unable to load incoming supply-chain transfers.">
+        <div className="flex flex-col items-center gap-3 py-12 text-center">
+          <p className="text-sm text-rose-700">Incoming transfers could not be loaded from the server.</p>
+          <Button onClick={() => refetch()} variant="secondary" size="sm">Retry</Button>
+        </div>
+      </PageContainer>
+    );
+  }
+
   return (
     <PageContainer
       title="Incoming Handoff Requests"
@@ -156,14 +218,41 @@ export const Incoming: React.FC = () => {
                   <span className="font-semibold text-slate-800 truncate max-w-[150px]">{req.fromOrg}</span>
                 </div>
                 <div className="flex flex-col mt-1">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Source</span>
+                  <span className="font-semibold text-slate-800">{req.sourceLocation}</span>
+                </div>
+                <div className="flex flex-col mt-1">
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">AI Accuracy</span>
-                  <span className="font-semibold text-slate-800">{(req.confidence * 100).toFixed(0)}%</span>
+                  <span className="font-semibold text-slate-800">{typeof req.confidence === 'number' ? `${(req.confidence * 100).toFixed(0)}%` : 'Needs review'}</span>
                 </div>
                 <div className="flex flex-col mt-1">
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Risk Assessment</span>
                   <span className="font-semibold text-emerald-600">🟢 {req.riskLevel}</span>
                 </div>
               </div>
+              {req.collectorInfo && (
+                <div className="rounded-lg border border-slate-100 bg-slate-50 p-3 text-xs">
+                  <p className="font-bold text-slate-700">Collector: {req.collectorInfo.name} ({req.collectorInfo.participantId})</p>
+                  <p className="mt-1 text-slate-500">{req.collectorInfo.organizationName} · {req.collectorInfo.location}</p>
+                </div>
+              )}
+              {req.identification?.imageUrl && (
+                <img
+                  src={req.identification.imageUrl}
+                  alt={`Uploaded material for batch ${req.batchId}`}
+                  className="max-h-64 max-w-sm rounded-lg border border-slate-200 object-contain"
+                />
+              )}
+              {req.verificationRecords.length > 0 && (
+                <div className="text-xs text-slate-600">
+                  <p className="font-bold text-slate-700">Previous verification records</p>
+                  {req.verificationRecords.map((record, index) => (
+                    <p key={`${record.date}-${index}`} className="mt-1">
+                      {record.actorRole}: {record.decision || 'Recorded'} — {record.remarks || 'No remarks'}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Action buttons with Loading guards Section 87 */}
@@ -181,8 +270,8 @@ export const Incoming: React.FC = () => {
               <Button
                 variant="primary"
                 size="sm"
-                onClick={() => handleAccept(req)}
-                isLoading={acceptMutation.isPending && acceptMutation.variables === req.transferId}
+                onClick={() => handleAcceptClick(req)}
+                isLoading={acceptMutation.isPending && acceptMutation.variables?.transferId === req.transferId}
                 className="flex-1 sm:flex-initial gap-1.5 text-xs font-bold"
                 disabled={isMutationPending}
               >
@@ -203,6 +292,59 @@ export const Incoming: React.FC = () => {
           </Card>
         ))}
       </div>
+
+      <Modal
+        isOpen={isAcceptModalOpen}
+        onClose={() => setIsAcceptModalOpen(false)}
+        title={`Verify and accept ${selectedRequest?.batchId ?? 'batch'}`}
+        footer={
+          <div className="flex gap-3">
+            <Button variant="secondary" onClick={() => setIsAcceptModalOpen(false)} disabled={isMutationPending}>Cancel</Button>
+            <Button
+              variant="primary"
+              onClick={handleAcceptSubmit}
+              isLoading={acceptMutation.isPending}
+              disabled={isMutationPending}
+            >
+              Confirm physical verification and accept
+            </Button>
+          </div>
+        }
+      >
+        <form onSubmit={handleAcceptSubmit} className="flex flex-col gap-4">
+          <p className="text-xs text-slate-600">
+            Confirm the physical material, package weight, and seal before accepting custody. Failed checks must be rejected.
+          </p>
+          {([
+            ['visualIntegrity', 'Material matches the identification image'],
+            ['weightMatch', 'Weight and volume match the shipment details'],
+            ['sealCheck', 'Packaging and seals are intact'],
+          ] as const).map(([field, label]) => (
+            <label key={field} className="flex items-center gap-3 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                checked={checks[field]}
+                onChange={(event) => setChecks((previous) => ({ ...previous, [field]: event.target.checked }))}
+                disabled={isMutationPending}
+              />
+              {label}
+            </label>
+          ))}
+          {errors.checks && <span role="alert" className="text-xs text-rose-600">{errors.checks}</span>}
+          <label htmlFor="acceptRemarks" className="text-xs font-semibold text-slate-700">Verification remarks (required)</label>
+          <textarea
+            id="acceptRemarks"
+            value={acceptRemarks}
+            onChange={(event) => setAcceptRemarks(event.target.value)}
+            minLength={5}
+            maxLength={1000}
+            required
+            disabled={isMutationPending}
+            className="min-h-24 rounded-lg border border-slate-200 px-3 py-2 text-sm"
+          />
+          {errors.remarks && <span role="alert" className="text-xs text-rose-600">{errors.remarks}</span>}
+        </form>
+      </Modal>
 
       {/* Reject Modal dialog Section 36 */}
       <Modal
@@ -232,7 +374,7 @@ export const Incoming: React.FC = () => {
             <div className="flex flex-col text-xs">
               <span className="font-bold">Cautionary Notice</span>
               <span className="text-rose-800/90 mt-1">
-                Rejecting this transfer will leave the batch owned by the sender. The rejection event and reason will be logged permanently in the batch history.
+                Rejecting this transfer terminates the batch journey. Ownership remains with the sender and the rejection reason is added to the audit history.
               </span>
             </div>
           </div>

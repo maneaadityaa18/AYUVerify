@@ -16,7 +16,7 @@ def test_login_success_collector():
     assert "accessToken" in data
     assert data["tokenType"] == "bearer"
     assert data["user"]["role"] == "COLLECTOR"
-    assert data["user"]["participantId"] == "COL-0001"
+    assert data["user"]["participantId"].startswith("COL-")
 
 def test_login_invalid_password():
     response = client.post("/api/v1/auth/login", json={

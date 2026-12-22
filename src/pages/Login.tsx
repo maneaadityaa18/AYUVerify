@@ -43,9 +43,15 @@ export const Login: React.FC = () => {
     setIsLoading(true);
 
     try {
-      await login({ email, password });
+      const user = await login({ email, password });
       showToast('Logged in successfully!', 'success');
-      navigate('/app/dashboard');
+      if (user.role === 'ADMIN') {
+        navigate('/admin/dashboard');
+      } else if (user.role === 'EXPERT') {
+        navigate('/expert/dashboard');
+      } else {
+        navigate('/app/dashboard');
+      }
     } catch (err) {
       const friendlyMsg = getFriendlyErrorMessage(err);
       showToast(friendlyMsg, 'error');

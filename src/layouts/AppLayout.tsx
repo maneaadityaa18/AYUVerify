@@ -39,6 +39,12 @@ export const AppLayout: React.FC = () => {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   
   const currentRole = user?.role || 'COLLECTOR';
+  const dashboardPath =
+    currentRole === 'ADMIN'
+      ? '/admin/dashboard'
+      : currentRole === 'EXPERT'
+        ? '/expert/dashboard'
+        : '/app/dashboard';
   const userInitials = user?.name
     ? user.name.split(' ').map((n) => n[0]).join('').toUpperCase().slice(0, 2)
     : 'US';
@@ -137,7 +143,7 @@ export const AppLayout: React.FC = () => {
       >
         {/* Brand Header */}
         <div className="h-16 flex items-center justify-between px-6 border-b border-slate-100 shrink-0">
-          <Link to="/app/dashboard" className="flex items-center gap-2">
+          <Link to={dashboardPath} className="flex items-center gap-2">
             <div className="p-2 rounded-xl bg-ayur-green-50 text-ayur-green-600">
               <Leaf className="h-5 w-5" />
             </div>

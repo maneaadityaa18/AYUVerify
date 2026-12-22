@@ -1,6 +1,7 @@
 import os
 import time
 import secrets
+import math
 from typing import List, Optional
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -12,19 +13,16 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from bson.objectid import ObjectId
 import pymongo
+from pymongo.errors import DuplicateKeyError
 
 from .config import settings
 from .database import db, seed_database
 from .security import hash_password, verify_password, create_access_token, decode_access_token
-from .models import RoleEnum, UserRegister, UserLogin, UserResponse, TokenResponse, BatchCreate, BatchVerify, TransferCreate, TransferReject, IssueReport, ExpertDecision
+from .models import RoleEnum, UserRegister, UserLogin, UserResponse, TokenResponse, BatchCreate, BatchVerify, TransferAcceptance, TransferCreate, TransferReject, IssueReport, ExpertDecision
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Seed database and ensure indexes safely
-    try:
-        seed_database()
-    except Exception as e:
-        print(f"[Lifespan Startup Notice]: {e}")
+    seed_database()
     yield
     # Shutdown logic if any
 
@@ -81,10 +79,126 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
 # ==========================================
 @app.get("/health")
 def get_health():
+    try:
+        db.command("ping")
+        return {
+            "status": "ok",
+            "service": "AyurVerify API",
+            "database": "connected",
+        }
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "status": "degraded",
+                "service": "AyurVerify API",
+                "database": "unavailable",
+            },
+        )
+
+
+SUPPLY_CHAIN_NEXT_ROLE = {
+    "COLLECTOR": "WHOLESALER",
+    "WHOLESALER": "DISTRIBUTOR",
+    "DISTRIBUTOR": "MANUFACTURER",
+}
+
+
+def _allocate_batch_id() -> str:
+    try:
+        counter = db["counters"].find_one_and_update(
+            {"_id": "batch_id_2026"},
+            {"$inc": {"value": 1}},
+            upsert=True,
+            return_document=pymongo.ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        counter = db["counters"].find_one_and_update(
+            {"_id": "batch_id_2026"},
+            {"$inc": {"value": 1}},
+            return_document=pymongo.ReturnDocument.AFTER,
+        )
+    batch_id = f"AYV-2026-{counter['value']:05d}"
+    while db["batches"].find_one({"batchId": batch_id}):
+        counter = db["counters"].find_one_and_update(
+            {"_id": "batch_id_2026"},
+            {"$inc": {"value": 1}},
+            return_document=pymongo.ReturnDocument.AFTER,
+        )
+        batch_id = f"AYV-2026-{counter['value']:05d}"
+    return batch_id
+
+
+def _build_batch_passport(batch: dict) -> dict:
+    material = db["materials"].find_one({"materialId": batch.get("materialId")})
+    identification = db["identifications"].find_one(
+        {"identificationId": batch.get("identificationId")}
+    )
+    creator = db["users"].find_one({"participantId": batch.get("createdBy")})
+    owner = db["users"].find_one({"participantId": batch.get("currentOwner")})
+    if identification:
+        identification["_id"] = str(identification.get("_id", ""))
+
+    transfers = list(
+        db["transfers"].find({"batchId": batch["batchId"]}).sort("createdAt", pymongo.ASCENDING)
+    )
+    for transfer in transfers:
+        transfer["_id"] = str(transfer.get("_id", ""))
+
     return {
-        "status": "ok",
-        "service": "AyurVerify API"
+        "batchId": batch["batchId"],
+        "identificationId": batch.get("identificationId"),
+        "materialId": batch.get("materialId"),
+        "createdBy": batch.get("createdBy"),
+        "createdByInfo": {
+            "participantId": creator.get("participantId"),
+            "name": creator.get("name"),
+            "organizationName": creator.get("organizationName"),
+            "location": creator.get("location"),
+            "role": creator.get("role"),
+        } if creator else None,
+        "currentOwner": batch.get("currentOwner"),
+        "currentOwnerId": batch.get("currentOwner"),
+        "currentOwnerInfo": {
+            "participantId": owner.get("participantId"),
+            "name": owner.get("name"),
+            "organizationName": owner.get("organizationName"),
+            "role": owner.get("role"),
+            "location": owner.get("location"),
+        } if owner else None,
+        "status": batch.get("status"),
+        "verificationStatus": batch.get("verificationStatus", "Pending"),
+        "riskLevel": batch.get("riskLevel", "LOW"),
+        "transferredTo": batch.get("transferredTo"),
+        "transferredToName": batch.get("transferredToName"),
+        "createdAt": batch.get("createdAt"),
+        "sourceLocation": batch.get("sourceLocation"),
+        "notes": batch.get("notes", ""),
+        "history": batch.get("history", []),
+        "transferHistory": transfers,
+        "verificationRecords": batch.get("verificationRecords", []),
+        "reportedIssue": batch.get("reportedIssue"),
+        "expertReviewRequired": batch.get("expertReviewRequired", False),
+        "expertReviewReasons": batch.get("expertReviewReasons", []),
+        "expertReviewStatus": batch.get("expertReviewStatus"),
+        "material": {
+            "materialId": material.get("materialId"),
+            "materialName": material.get("materialName"),
+            "scientificName": material.get("scientificName"),
+        } if material else None,
+        "identification": identification,
     }
+
+
+def _can_access_batch(batch: dict, current_user: dict) -> bool:
+    if current_user.get("role") == "ADMIN":
+        return True
+    participants = set(batch.get("journeyParticipants", []))
+    participants.update([batch.get("createdBy"), batch.get("currentOwner")])
+    pending = batch.get("pendingTransfer") or {}
+    if pending.get("recipientId"):
+        participants.add(pending["recipientId"])
+    return current_user.get("participantId") in participants
 
 # ==========================================
 # 1. Authentication Routes
@@ -424,30 +538,43 @@ def get_prediction_history(current_user: dict = Depends(get_current_user), limit
 # ==========================================
 @app.post("/api/v1/batches")
 def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user)):
-    # Role gate: Only Collectors can initiate batches
     if current_user["role"] != "COLLECTOR":
         raise HTTPException(status_code=403, detail="Only Collector participants can register new batches.")
 
-    # Check identification eligibility
     ident = db["identifications"].find_one({"identificationId": req.identificationId})
     if not ident:
         raise HTTPException(status_code=404, detail="Crop identification record not found.")
+    if ident.get("userId") != current_user["participantId"]:
+        raise HTTPException(status_code=403, detail="You can only create a batch from your own identification.")
 
-    # Check if batch was already registered
-    existing = db["batches"].find_one({"identificationId": req.identificationId})
-    if existing:
-        raise HTTPException(status_code=400, detail="A digital passport batch has already been created for this crop identification.")
+    material = db["materials"].find_one({"materialId": req.materialId})
+    if not material:
+        raise HTTPException(status_code=404, detail="Selected botanical material was not found.")
 
-    # Generate official Batch ID (e.g. AYV-2026-00042) with collision prevention
-    count = db["batches"].count_documents({}) + 1
-    batch_id = f"AYV-2026-{count:05d}"
-    while db["batches"].find_one({"batchId": batch_id}):
-        count += 1
-        batch_id = f"AYV-2026-{count:05d}"
+    prediction = ident.get("material") or {}
+    confidence = ident.get("confidence")
+    prediction_material_id = prediction.get("id")
+    detections = ident.get("detections") or []
+    review_reasons = []
+    try:
+        confidence_score = float(confidence)
+        confidence_is_valid = math.isfinite(confidence_score) and 0 <= confidence_score <= 1
+    except (TypeError, ValueError):
+        confidence_score = None
+        confidence_is_valid = False
+    if not confidence_is_valid or confidence_score < 0.7:
+        review_reasons.append("LOW_CONFIDENCE")
+    if not prediction_material_id or prediction_material_id != req.materialId:
+        review_reasons.append("UNSUPPORTED_OR_MISMATCHED_CLASS")
+    if not detections:
+        review_reasons.append("NO_SUPPORTED_DETECTION")
+    if ident.get("riskLevel", "LOW") != "LOW":
+        review_reasons.append("PREDICTION_RISK_REQUIRES_REVIEW")
+
+    requires_expert_review = bool(review_reasons)
+    batch_id = _allocate_batch_id()
 
     now_str = datetime.now(timezone.utc).isoformat()
-
-    # Setup timeline history log
     initial_history = [
         {
             "type": "BATCH_CREATED",
@@ -459,7 +586,6 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
             "detail": f"Batch initialized at {req.sourceLocation} by Collector {current_user['name']} ({current_user['organizationName']})."
         }
     ]
-
     initial_verification = [
         {
             "verifiedBy": current_user["participantId"],
@@ -468,14 +594,22 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
             "organizationName": current_user["organizationName"],
             "date": now_str,
             "location": req.sourceLocation,
-            "checks": {
-                "visualIntegrity": True,
-                "weightMatch": True,
-                "sealCheck": True
-            },
-            "comments": "Initial collector registration & AI species verification."
+            "verificationType": "AI_IDENTIFICATION",
+            "decision": "IDENTIFIED",
+            "remarks": f"Batch registered from identification {req.identificationId}.",
+            "comments": f"Batch registered from identification {req.identificationId}.",
         }
     ]
+    if requires_expert_review:
+        initial_history.append({
+            "type": "EXPERT_REVIEW_REQUIRED",
+            "actor": current_user["participantId"],
+            "actorName": current_user["name"],
+            "actorRole": current_user["role"],
+            "date": now_str,
+            "location": req.sourceLocation,
+            "detail": f"Expert review required before transfer: {', '.join(review_reasons)}.",
+        })
 
     batch_doc = {
         "batchId": batch_id,
@@ -483,27 +617,51 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
         "materialId": req.materialId,
         "createdBy": current_user["participantId"],
         "currentOwner": current_user["participantId"],
-        "status": "READY_FOR_TRANSFER",
+        "currentOwnerId": current_user["participantId"],
+        "journeyParticipants": [current_user["participantId"]],
+        "status": "PENDING_EXPERT_REVIEW" if requires_expert_review else "READY_FOR_TRANSFER",
+        "verificationStatus": "Pending Expert Review" if requires_expert_review else "Pending Wholesaler Verification",
+        "expertReviewRequired": requires_expert_review,
+        "expertReviewResumeStatus": "READY_FOR_TRANSFER",
+        "expertReviewResumeVerificationStatus": "Pending Wholesaler Verification",
+        "expertReviewReasons": review_reasons,
+        "pendingTransfer": None,
         "riskLevel": ident.get("riskLevel", "LOW"),
         "createdAt": now_str,
         "sourceLocation": req.sourceLocation,
         "notes": req.notes or "",
         "history": initial_history,
-        "verificationRecords": initial_verification
+        "verificationRecords": initial_verification,
+        "transferHistory": [],
+        "reportedIssue": {
+            "reason": "AI identification requires expert review",
+            "description": f"Expert review reasons: {', '.join(review_reasons)}.",
+            "reportedBy": current_user["participantId"],
+            "reportedByName": current_user["name"],
+            "reportedByRole": current_user["role"],
+            "createdAt": now_str,
+        } if requires_expert_review else None,
     }
+    batch_doc.pop("pendingTransfer")
 
-    db["batches"].insert_one(batch_doc)
+    try:
+        db["batches"].insert_one(batch_doc)
+    except pymongo.errors.DuplicateKeyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="A batch already exists for this crop identification or the batch ID was concurrently allocated.",
+        ) from exc
     batch_doc["_id"] = str(batch_doc["_id"])
     return batch_doc
 
 @app.get("/api/v1/batches")
 def get_user_batches(current_user: dict = Depends(get_current_user)):
     participant_id = current_user["participantId"]
-    # Query batches where user is current owner or creator (or all batches for admin audit)
     query = {} if current_user.get("role") == "ADMIN" else {
         "$or": [
             {"currentOwner": participant_id},
-            {"createdBy": participant_id}
+            {"createdBy": participant_id},
+            {"journeyParticipants": participant_id},
         ]
     }
     batches = list(db["batches"].find(query).sort("createdAt", pymongo.DESCENDING))
@@ -523,6 +681,7 @@ def get_user_batches(current_user: dict = Depends(get_current_user)):
             b["currentOwnerName"] = f"{owner_user['organizationName']} ({b['currentOwner']})"
         else:
             b["currentOwnerName"] = b["currentOwner"]
+        b["currentOwnerId"] = b.get("currentOwner")
 
     return batches
 
@@ -531,53 +690,9 @@ def get_batch_passport(batchId: str, current_user: dict = Depends(get_current_us
     batch = db["batches"].find_one({"batchId": batchId})
     if not batch:
         raise HTTPException(status_code=404, detail="Material batch passport not found.")
-
-    batch["_id"] = str(batch["_id"])
-
-    mat = db["materials"].find_one({"materialId": batch["materialId"]})
-    ident = db["identifications"].find_one({"identificationId": batch["identificationId"]})
-    if ident:
-        ident["_id"] = str(ident["_id"])
-
-    creator = db["users"].find_one({"participantId": batch["createdBy"]})
-    owner = db["users"].find_one({"participantId": batch["currentOwner"]})
-
-    return {
-        "batchId": batch["batchId"],
-        "identificationId": batch["identificationId"],
-        "materialId": batch["materialId"],
-        "createdBy": batch["createdBy"],
-        "createdByInfo": {
-            "participantId": creator["participantId"],
-            "name": creator["name"],
-            "organizationName": creator["organizationName"],
-            "location": creator["location"]
-        } if creator else None,
-        "currentOwner": batch["currentOwner"],
-        "currentOwnerInfo": {
-            "participantId": owner["participantId"],
-            "name": owner["name"],
-            "organizationName": owner["organizationName"],
-            "role": owner["role"],
-            "location": owner["location"]
-        } if owner else None,
-        "status": batch["status"],
-        "riskLevel": batch.get("riskLevel", "LOW"),
-        "transferredTo": batch.get("transferredTo"),
-        "transferredToName": batch.get("transferredToName"),
-        "createdAt": batch["createdAt"],
-        "sourceLocation": batch["sourceLocation"],
-        "notes": batch.get("notes", ""),
-        "history": batch.get("history", []),
-        "verificationRecords": batch.get("verificationRecords", []),
-        "reportedIssue": batch.get("reportedIssue"),
-        "material": {
-            "materialId": mat["materialId"] if mat else batch["materialId"],
-            "materialName": mat["materialName"] if mat else "Unknown Material",
-            "scientificName": mat["scientificName"] if mat else "Unknown Taxonomy"
-        } if mat else None,
-        "identification": ident
-    }
+    if not _can_access_batch(batch, current_user):
+        raise HTTPException(status_code=403, detail="You are not part of this batch's supply-chain journey.")
+    return _build_batch_passport(batch)
 
 @app.post("/api/v1/batches/{batchId}/verify")
 def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = Depends(get_current_user)):
@@ -585,9 +700,19 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
     if not batch:
         raise HTTPException(status_code=404, detail="Batch passport not found.")
 
-    # Check custody
     if batch["currentOwner"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You can only verify batches currently under your custody.")
+    if current_user["role"] == "COLLECTOR" or batch.get("status") not in ["VERIFIED", "TRANSFER_ACCEPTED"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Physical receipt verification is recorded when the intended recipient accepts a transfer.",
+        )
+    is_legacy_acceptance = batch.get("status") == "TRANSFER_ACCEPTED"
+    if is_legacy_acceptance:
+        if not (req.visualIntegrity and req.weightMatch and req.sealCheck):
+            raise HTTPException(status_code=422, detail="Failed physical checks must be rejected.")
+        if len((req.comments or "").strip()) < 5:
+            raise HTTPException(status_code=422, detail="Verification remarks must contain at least 5 characters.")
 
     now_str = datetime.now(timezone.utc).isoformat()
     verification_record = {
@@ -597,11 +722,14 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
         "organizationName": current_user["organizationName"],
         "date": now_str,
         "location": current_user["location"],
+        "verificationType": "SUPPLEMENTAL_PHYSICAL_CHECK",
+        "decision": "VERIFIED",
         "checks": {
             "visualIntegrity": req.visualIntegrity,
             "weightMatch": req.weightMatch,
             "sealCheck": req.sealCheck
         },
+        "remarks": req.comments or "",
         "comments": req.comments or ""
     }
 
@@ -615,18 +743,34 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
         "detail": f"Physical packaging inspected by {current_user['name']} ({current_user['role']} at {current_user['organizationName']}). Checks - Visual: {'PASS' if req.visualIntegrity else 'FAIL'}, Weight: {'PASS' if req.weightMatch else 'FAIL'}, Seals: {'PASS' if req.sealCheck else 'FAIL'}. Comments: {req.comments or 'None'}."
     }
 
-    next_status = "COMPLETED" if current_user["role"] == "MANUFACTURER" else "VERIFIED"
-
-    db["batches"].update_one(
-        {"batchId": batchId},
+    next_status = (
+        "COMPLETED" if is_legacy_acceptance and current_user["role"] == "MANUFACTURER"
+        else "VERIFIED"
+    )
+    if is_legacy_acceptance:
+        verification_record["verificationType"] = "LEGACY_TRANSFER_ACCEPTANCE"
+        verification_status = f"Verified by {current_user['role'].title()}"
+        if next_status == "COMPLETED":
+            verification_status = "Verified by Manufacturer — Supply Chain Completed"
+    else:
+        verification_status = batch.get("verificationStatus", "Verified")
+    update_fields = {"status": next_status, "verificationStatus": verification_status} if is_legacy_acceptance else {}
+    updated = db["batches"].update_one(
         {
+            "batchId": batchId,
+            "currentOwner": current_user["participantId"],
+            "status": batch["status"],
+        },
+        {
+            "$set": update_fields,
             "$push": {
                 "history": verification_event,
                 "verificationRecords": verification_record
-            },
-            "$set": {"status": next_status}
+            }
         }
     )
+    if updated.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Batch state changed before verification could be recorded.")
     return {"message": "Physical verification successfully logged.", "status": next_status}
 
 # ==========================================
@@ -672,25 +816,23 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
     if batch["currentOwner"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail={"code": "BATCH_NOT_OWNED", "message": "You do not own this batch."})
 
-    # Check if transferable (READY_FOR_TRANSFER or VERIFIED)
     if batch["status"] not in ["READY_FOR_TRANSFER", "VERIFIED"]:
         raise HTTPException(
             status_code=400,
             detail={"code": "BATCH_NOT_TRANSFERABLE", "message": f"Batch status is {batch['status']}. Only ready/verified batches can be transferred."}
         )
+    if batch.get("expertReviewRequired"):
+        raise HTTPException(status_code=409, detail="Expert approval is required before this batch can be transferred.")
 
-    # Verify recipient exists
     recipient = db["users"].find_one({"participantId": req.recipientId})
     if not recipient:
         raise HTTPException(status_code=404, detail={"code": "RECIPIENT_NOT_FOUND", "message": "The selected recipient participant does not exist."})
 
-    # Enforce strict supply-chain order: Collector -> Wholesaler -> Distributor -> Manufacturer
-    SUPPLY_CHAIN_NEXT_ROLE = {
-        "COLLECTOR": "WHOLESALER",
-        "WHOLESALER": "DISTRIBUTOR",
-        "DISTRIBUTOR": "MANUFACTURER",
-    }
-    expected_next_role = SUPPLY_CHAIN_NEXT_ROLE.get(current_user["role"])
+    owner = db["users"].find_one({"participantId": batch["currentOwner"]})
+    if not owner or owner.get("role") != current_user["role"]:
+        raise HTTPException(status_code=409, detail="Batch custodian role does not match the authenticated participant.")
+
+    expected_next_role = SUPPLY_CHAIN_NEXT_ROLE.get(owner["role"])
     if not expected_next_role:
         raise HTTPException(status_code=400, detail={"code": "TRANSFER_NOT_ALLOWED", "message": "This role cannot initiate a supply-chain transfer."})
     if recipient["role"] != expected_next_role:
@@ -702,11 +844,10 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
             }
         )
 
-    # Create collision-free transfer transaction
-    rand_suffix = secrets.token_hex(3).upper()
+    rand_suffix = secrets.token_hex(8).upper()
     transfer_id = f"TRF-2026-{rand_suffix}"
     while db["transfers"].find_one({"transferId": transfer_id}):
-        rand_suffix = secrets.token_hex(3).upper()
+        rand_suffix = secrets.token_hex(8).upper()
         transfer_id = f"TRF-2026-{rand_suffix}"
     now_str = datetime.now(timezone.utc).isoformat()
 
@@ -714,13 +855,15 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
         "transferId": transfer_id,
         "batchId": batchId,
         "senderId": current_user["participantId"],
+        "senderRole": current_user["role"],
         "recipientId": req.recipientId,
+        "recipientRole": recipient["role"],
         "note": req.note or "",
         "status": "PENDING",
-        "createdAt": now_str
+        "createdAt": now_str,
+        "updatedAt": now_str,
     }
 
-    # Timeline Handoff update
     timeline_event = {
         "type": "TRANSFER_REQUESTED",
         "actor": current_user["participantId"],
@@ -732,54 +875,101 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
     }
 
     db["transfers"].insert_one(transfer_doc)
-    db["batches"].update_one(
-        {"batchId": batchId},
+    reserved_batch = db["batches"].find_one_and_update(
+        {
+            "batchId": batchId,
+            "currentOwner": current_user["participantId"],
+            "status": {"$in": ["READY_FOR_TRANSFER", "VERIFIED"]},
+            "pendingTransfer": {"$exists": False},
+            "expertReviewRequired": {"$ne": True},
+        },
         {
             "$set": {
                 "status": "TRANSFER_PENDING",
                 "transferredTo": req.recipientId,
-                "transferredToName": recipient["organizationName"]
+                "transferredToName": recipient["organizationName"],
+                "pendingTransfer": {
+                    "transferId": transfer_id,
+                    "senderId": current_user["participantId"],
+                    "recipientId": req.recipientId,
+                    "recipientRole": recipient["role"],
+                    "createdAt": now_str,
+                },
             },
-            "$push": {"history": timeline_event}
-        }
+            "$addToSet": {"journeyParticipants": {"$each": [current_user["participantId"], req.recipientId]}},
+            "$push": {
+                "history": timeline_event,
+                "transferHistory": {
+                    "transferId": transfer_id,
+                    "senderId": current_user["participantId"],
+                    "senderRole": current_user["role"],
+                    "recipientId": req.recipientId,
+                    "recipientRole": recipient["role"],
+                    "status": "PENDING",
+                    "createdAt": now_str,
+                    "remarks": req.note or "",
+                },
+            },
+        },
+        return_document=pymongo.ReturnDocument.AFTER,
     )
+    if not reserved_batch:
+        db["transfers"].delete_one({"transferId": transfer_id, "status": "PENDING"})
+        raise HTTPException(status_code=409, detail="Batch state changed or another transfer request is already pending.")
 
     return {"message": "Handoff transfer request successfully dispatched.", "transferId": transfer_id}
 
 @app.get("/api/v1/transfers/incoming")
 def get_incoming_transfers(current_user: dict = Depends(get_current_user)):
-    transfers = list(db["transfers"].find({
-        "recipientId": current_user["participantId"],
-        "status": "PENDING"
-    }))
+    transfers = list(db["transfers"].find(
+        {"recipientId": current_user["participantId"], "status": "PENDING"}
+    ).sort("createdAt", pymongo.ASCENDING))
 
     detailed_requests = []
     for t in transfers:
-        # Load batch details
         batch = db["batches"].find_one({"batchId": t["batchId"]})
-        if batch:
-            mat = db["materials"].find_one({"materialId": batch["materialId"]})
-            sender = db["users"].find_one({"participantId": t["senderId"]})
-            ident = db["identifications"].find_one({"identificationId": batch["identificationId"]})
-            detailed_requests.append({
-                "transferId": t["transferId"],
-                "batchId": t["batchId"],
-                "material": mat["materialName"] if mat else "Unknown Material",
-                "materialId": batch["materialId"],
-                "scientificName": mat["scientificName"] if mat else "Unknown Taxonomy",
-                "fromId": t["senderId"],
-                "fromOrg": sender["organizationName"] if sender else "Unknown Organization",
-                "fromName": sender["name"] if sender else "Unknown User",
-                "fromRole": sender["role"] if sender else "Unknown Role",
-                "confidence": ident["confidence"] if ident else 0.94,
-                "riskLevel": batch.get("riskLevel", "LOW"),
-                "date": t["createdAt"],
-                "note": t.get("note", "")
-            })
+        if not batch:
+            continue
+        pending = batch.get("pendingTransfer") or {}
+        if (
+            batch.get("status") != "TRANSFER_PENDING"
+            or pending.get("transferId") != t["transferId"]
+            or pending.get("recipientId") != current_user["participantId"]
+        ):
+            continue
+        sender = db["users"].find_one({"participantId": t["senderId"]})
+        passport = _build_batch_passport(batch)
+        identification = passport["identification"] or {}
+        detailed_requests.append({
+            "transferId": t["transferId"],
+            "batchId": t["batchId"],
+            "material": (passport.get("material") or {}).get("materialName", "Unknown Material"),
+            "materialId": batch.get("materialId"),
+            "scientificName": (passport.get("material") or {}).get("scientificName", "Unknown Taxonomy"),
+            "fromId": t["senderId"],
+            "fromOrg": sender.get("organizationName", "Unknown Organization") if sender else "Unknown Organization",
+            "fromName": sender.get("name", "Unknown User") if sender else "Unknown User",
+            "fromRole": t.get("senderRole", sender.get("role") if sender else "Unknown Role"),
+            "toId": t["recipientId"],
+            "toRole": t.get("recipientRole"),
+            "confidence": identification.get("confidence"),
+            "riskLevel": batch.get("riskLevel", "LOW"),
+            "date": t["createdAt"],
+            "note": t.get("note", ""),
+            "sourceLocation": batch.get("sourceLocation"),
+            "collectorInfo": passport.get("createdByInfo"),
+            "identification": identification,
+            "verificationRecords": passport.get("verificationRecords", []),
+            "history": passport.get("history", []),
+        })
     return detailed_requests
 
 @app.post("/api/v1/transfers/{transferId}/accept")
-def accept_handoff_transfer(transferId: str, current_user: dict = Depends(get_current_user)):
+def accept_handoff_transfer(
+    transferId: str,
+    req: TransferAcceptance,
+    current_user: dict = Depends(get_current_user),
+):
     transfer = db["transfers"].find_one({"transferId": transferId})
     if not transfer:
         raise HTTPException(status_code=404, detail="Handoff request transaction not found.")
@@ -789,16 +979,28 @@ def accept_handoff_transfer(transferId: str, current_user: dict = Depends(get_cu
 
     if transfer["recipientId"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You do not have permission to accept this handoff.")
+    if not (req.visualIntegrity and req.weightMatch and req.sealCheck):
+        raise HTTPException(status_code=422, detail="Failed physical checks must be submitted as a rejection.")
+
+    batch = db["batches"].find_one({"batchId": transfer["batchId"]})
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch passport not found.")
+    if (
+        batch.get("status") != "TRANSFER_PENDING"
+        or batch.get("currentOwner") != transfer["senderId"]
+        or (batch.get("pendingTransfer") or {}).get("transferId") != transferId
+    ):
+        raise HTTPException(status_code=409, detail="Transfer is no longer the active pending handoff for this batch.")
+    if transfer.get("recipientRole") != current_user["role"]:
+        raise HTTPException(status_code=403, detail="The authenticated participant role does not match the transfer recipient role.")
+
+    sender = db["users"].find_one({"participantId": transfer["senderId"]})
+    if not sender or sender.get("role") != transfer.get("senderRole"):
+        raise HTTPException(status_code=409, detail="Transfer sender identity or role is no longer valid.")
+    if SUPPLY_CHAIN_NEXT_ROLE.get(sender["role"]) != current_user["role"]:
+        raise HTTPException(status_code=409, detail="Transfer does not follow the required supply-chain sequence.")
 
     now_str = datetime.now(timezone.utc).isoformat()
-
-    # Update transfer status
-    db["transfers"].update_one(
-        {"transferId": transferId},
-        {"$set": {"status": "ACCEPTED", "completedAt": now_str}}
-    )
-
-    # Update batch owner
     timeline_event = {
         "type": "TRANSFER_ACCEPTED",
         "actor": current_user["participantId"],
@@ -806,21 +1008,93 @@ def accept_handoff_transfer(transferId: str, current_user: dict = Depends(get_cu
         "actorRole": current_user["role"],
         "date": now_str,
         "location": current_user["location"],
-        "detail": f"Handoff accepted by {current_user['organizationName']} ({current_user['participantId']}). Custody transferred."
+        "detail": f"Handoff accepted by {current_user['organizationName']} ({current_user['participantId']}). Physical checks passed. Remarks: {req.remarks}"
     }
+    verification_record = {
+        "verifiedBy": current_user["participantId"],
+        "actorName": current_user["name"],
+        "actorRole": current_user["role"],
+        "organizationName": current_user["organizationName"],
+        "date": now_str,
+        "location": current_user["location"],
+        "verificationType": "TRANSFER_ACCEPTANCE",
+        "decision": "ACCEPTED",
+        "remarks": req.remarks,
+        "comments": req.remarks,
+        "transferId": transferId,
+        "checks": {
+            "visualIntegrity": req.visualIntegrity,
+            "weightMatch": req.weightMatch,
+            "sealCheck": req.sealCheck,
+        },
+    }
+    is_final_handoff = current_user["role"] == "MANUFACTURER"
+    next_status = "COMPLETED" if is_final_handoff else "VERIFIED"
+    verification_status = f"Verified by {current_user['role'].title()}"
+    if is_final_handoff:
+        verification_status = "Verified by Manufacturer — Supply Chain Completed"
 
-    db["batches"].update_one(
-        {"batchId": transfer["batchId"]},
+    accepted_batch = db["batches"].find_one_and_update(
+        {
+            "batchId": transfer["batchId"],
+            "status": "TRANSFER_PENDING",
+            "currentOwner": transfer["senderId"],
+            "pendingTransfer.transferId": transferId,
+            "pendingTransfer.recipientId": current_user["participantId"],
+        },
         {
             "$set": {
                 "currentOwner": current_user["participantId"],
-                "status": "TRANSFER_ACCEPTED"
+                "currentOwnerId": current_user["participantId"],
+                "status": next_status,
+                "verificationStatus": verification_status,
+                "lastAcceptedTransferId": transferId,
             },
-            "$unset": {"transferredTo": 1, "transferredToName": 1},
-            "$push": {"history": timeline_event}
-        }
+            "$unset": {"transferredTo": 1, "transferredToName": 1, "pendingTransfer": 1},
+            "$addToSet": {"journeyParticipants": current_user["participantId"]},
+            "$push": {
+                "history": timeline_event,
+                "verificationRecords": verification_record,
+                "transferHistory": {
+                    "transferId": transferId,
+                    "senderId": transfer["senderId"],
+                    "senderRole": transfer["senderRole"],
+                    "recipientId": current_user["participantId"],
+                    "recipientRole": current_user["role"],
+                    "status": "ACCEPTED",
+                    "createdAt": transfer["createdAt"],
+                    "completedAt": now_str,
+                    "remarks": req.remarks,
+                },
+            },
+        },
+        return_document=pymongo.ReturnDocument.AFTER,
     )
-    return {"message": "Handoff successfully accepted. Custody transferred. Physical verification is now pending.", "status": "TRANSFER_ACCEPTED"}
+    if not accepted_batch:
+        raise HTTPException(status_code=409, detail="Batch state changed before acceptance; refresh and try again.")
+
+    transfer_update = db["transfers"].update_one(
+        {"transferId": transferId, "status": "PENDING"},
+        {
+            "$set": {
+                "status": "ACCEPTED",
+                "decision": "ACCEPTED",
+                "acceptedAt": now_str,
+                "completedAt": now_str,
+                "updatedAt": now_str,
+                "remarks": req.remarks,
+                "checks": verification_record["checks"],
+            }
+        },
+    )
+    if transfer_update.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Batch acceptance was recorded, but the transfer record could not be synchronized.")
+    return {
+        "message": "Physical verification accepted and custody transferred.",
+        "status": next_status,
+        "currentOwnerId": current_user["participantId"],
+        "verificationStatus": verification_status,
+    }
 
 @app.post("/api/v1/transfers/{transferId}/reject")
 def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: dict = Depends(get_current_user)):
@@ -833,16 +1107,17 @@ def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: 
 
     if transfer["recipientId"] != current_user["participantId"]:
         raise HTTPException(status_code=403, detail="You do not have permission to reject this handoff.")
+    if transfer.get("recipientRole") != current_user["role"]:
+        raise HTTPException(status_code=403, detail="The authenticated participant role does not match the transfer recipient role.")
+    batch = db["batches"].find_one({"batchId": transfer["batchId"]})
+    if not batch or (
+        batch.get("status") != "TRANSFER_PENDING"
+        or batch.get("currentOwner") != transfer["senderId"]
+        or (batch.get("pendingTransfer") or {}).get("transferId") != transferId
+    ):
+        raise HTTPException(status_code=409, detail="Transfer is no longer the active pending handoff for this batch.")
 
     now_str = datetime.now(timezone.utc).isoformat()
-
-    # Update transfer status
-    db["transfers"].update_one(
-        {"transferId": transferId},
-        {"$set": {"status": "REJECTED", "completedAt": now_str, "rejectionReason": req.reason}}
-    )
-
-    # Mark batch as rejected, log rejection reason
     timeline_event = {
         "type": "TRANSFER_REJECTED",
         "actor": current_user["participantId"],
@@ -852,16 +1127,72 @@ def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: 
         "location": current_user["location"],
         "detail": f"Handoff rejected by {current_user['organizationName']} ({current_user['participantId']}). Reason: {req.reason}"
     }
-
-    db["batches"].update_one(
-        {"batchId": transfer["batchId"]},
+    rejection_record = {
+        "verifiedBy": current_user["participantId"],
+        "actorName": current_user["name"],
+        "actorRole": current_user["role"],
+        "organizationName": current_user["organizationName"],
+        "date": now_str,
+        "location": current_user["location"],
+        "verificationType": "TRANSFER_ACCEPTANCE",
+        "decision": "REJECTED",
+        "remarks": req.reason,
+        "comments": req.reason,
+        "transferId": transferId,
+    }
+    rejected_batch = db["batches"].find_one_and_update(
         {
-            "$set": {"status": "REJECTED"},
-            "$unset": {"transferredTo": 1, "transferredToName": 1},
-            "$push": {"history": timeline_event}
-        }
+            "batchId": transfer["batchId"],
+            "status": "TRANSFER_PENDING",
+            "currentOwner": transfer["senderId"],
+            "pendingTransfer.transferId": transferId,
+            "pendingTransfer.recipientId": current_user["participantId"],
+        },
+        {
+            "$set": {
+                "status": "REJECTED",
+                "verificationStatus": f"Rejected by {current_user['role'].title()}",
+                "rejectionReason": req.reason,
+            },
+            "$unset": {"transferredTo": 1, "transferredToName": 1, "pendingTransfer": 1},
+            "$push": {
+                "history": timeline_event,
+                "verificationRecords": rejection_record,
+                "transferHistory": {
+                    "transferId": transferId,
+                    "senderId": transfer["senderId"],
+                    "senderRole": transfer["senderRole"],
+                    "recipientId": current_user["participantId"],
+                    "recipientRole": current_user["role"],
+                    "status": "REJECTED",
+                    "createdAt": transfer["createdAt"],
+                    "completedAt": now_str,
+                    "remarks": req.reason,
+                },
+            },
+        },
+        return_document=pymongo.ReturnDocument.AFTER,
     )
-    return {"message": "Handoff successfully rejected. Batch marked as rejected.", "status": "REJECTED"}
+    if not rejected_batch:
+        raise HTTPException(status_code=409, detail="Batch state changed before rejection; refresh and try again.")
+
+    transfer_update = db["transfers"].update_one(
+        {"transferId": transferId, "status": "PENDING"},
+        {
+            "$set": {
+                "status": "REJECTED",
+                "decision": "REJECTED",
+                "rejectedAt": now_str,
+                "completedAt": now_str,
+                "updatedAt": now_str,
+                "rejectionReason": req.reason,
+                "remarks": req.reason,
+            }
+        },
+    )
+    if transfer_update.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Batch rejection was recorded, but the transfer record could not be synchronized.")
+    return {"message": "Handoff rejected. Batch journey terminated.", "status": "REJECTED"}
 
 # ==========================================
 # 7. QR / Public Batch Lookup
@@ -965,8 +1296,12 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
 
     now_str = datetime.now(timezone.utc).isoformat()
 
-    if current_user["role"] in ["COLLECTOR", "EXPERT"]:
-        raise HTTPException(status_code=403, detail="Only supply chain custodians can report identification issues.")
+    if current_user["role"] not in ["WHOLESALER", "DISTRIBUTOR", "MANUFACTURER"]:
+        raise HTTPException(status_code=403, detail="Only downstream supply-chain custodians can report identification issues.")
+    if batch.get("currentOwner") != current_user["participantId"]:
+        raise HTTPException(status_code=403, detail="Only the current custodian can report an identification issue.")
+    if batch.get("status") not in ["READY_FOR_TRANSFER", "VERIFIED"]:
+        raise HTTPException(status_code=409, detail="This batch cannot be escalated from its current lifecycle state.")
 
     timeline_event = {
         "type": "ISSUE_REPORTED",
@@ -977,12 +1312,30 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
         "location": current_user["location"],
         "detail": f"Identification issue reported by {current_user['name']} ({current_user['role']}). Reason: {req.reason}. Description: {req.description}."
     }
-
-    db["batches"].update_one(
-        {"batchId": batchId},
+    issue_record = {
+        "verifiedBy": current_user["participantId"],
+        "actorName": current_user["name"],
+        "actorRole": current_user["role"],
+        "organizationName": current_user["organizationName"],
+        "date": now_str,
+        "verificationType": "EXPERT_REVIEW_ESCALATION",
+        "decision": "NEEDS_REVIEW",
+        "remarks": req.description,
+        "comments": req.description,
+    }
+    updated = db["batches"].update_one(
+        {
+            "batchId": batchId,
+            "currentOwner": current_user["participantId"],
+            "status": batch["status"],
+        },
         {
             "$set": {
                 "status": "PENDING_EXPERT_REVIEW",
+                "verificationStatus": "Pending Expert Review",
+                "expertReviewRequired": True,
+                "expertReviewResumeStatus": batch["status"],
+                "expertReviewResumeVerificationStatus": batch.get("verificationStatus", "Pending Wholesaler Verification"),
                 "reportedIssue": {
                     "reason": req.reason,
                     "description": req.description,
@@ -992,9 +1345,14 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
                     "createdAt": now_str
                 }
             },
-            "$push": {"history": timeline_event}
+            "$push": {
+                "history": timeline_event,
+                "verificationRecords": issue_record,
+            }
         }
     )
+    if updated.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Batch state changed before it could be escalated.")
     return {"message": "Batch flagged for expert review.", "status": "PENDING_EXPERT_REVIEW"}
 
 @app.get("/api/v1/expert/reviews")
@@ -1002,23 +1360,23 @@ def get_expert_reviews(current_user: dict = Depends(get_current_user)):
     if current_user["role"] not in ["EXPERT", "ADMIN"]:
         raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
 
-    batches = list(db["batches"].find({"status": "PENDING_EXPERT_REVIEW"}))
+    batches = list(db["batches"].find({"status": "PENDING_EXPERT_REVIEW"}).sort("createdAt", pymongo.ASCENDING))
     detailed_reviews = []
     for b in batches:
-        b["_id"] = str(b["_id"])
-        mat = db["materials"].find_one({"materialId": b["materialId"]})
-        ident = db["identifications"].find_one({"identificationId": b["identificationId"]})
-        if ident:
-            ident["_id"] = str(ident["_id"])
-
+        passport = _build_batch_passport(b)
         detailed_reviews.append({
             "batchId": b["batchId"],
-            "materialName": mat["materialName"] if mat else "Unknown Material",
-            "scientificName": mat["scientificName"] if mat else "Unknown",
+            "materialName": (passport.get("material") or {}).get("materialName", "Unknown Material"),
+            "scientificName": (passport.get("material") or {}).get("scientificName", "Unknown"),
             "status": b["status"],
             "reportedIssue": b.get("reportedIssue"),
-            "identification": ident,
-            "createdAt": b["createdAt"]
+            "identification": passport.get("identification"),
+            "expertReviewReasons": b.get("expertReviewReasons", []),
+            "createdByInfo": passport.get("createdByInfo"),
+            "currentOwnerInfo": passport.get("currentOwnerInfo"),
+            "sourceLocation": b.get("sourceLocation"),
+            "verificationRecords": b.get("verificationRecords", []),
+            "createdAt": b["createdAt"],
         })
     return detailed_reviews
 
@@ -1027,48 +1385,24 @@ def get_expert_review_detail(batchId: str, current_user: dict = Depends(get_curr
     if current_user["role"] not in ["EXPERT", "ADMIN"]:
         raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
 
-    batch = db["batches"].find_one({"batchId": batchId})
+    batch = db["batches"].find_one({"batchId": batchId, "status": "PENDING_EXPERT_REVIEW"})
     if not batch:
-        raise HTTPException(status_code=404, detail="Batch passport not found.")
-
-    batch["_id"] = str(batch["_id"])
-    mat = db["materials"].find_one({"materialId": batch["materialId"]})
-    ident = db["identifications"].find_one({"identificationId": batch["identificationId"]})
-    if ident:
-        ident["_id"] = str(ident["_id"])
-
-    return {
-        "batchId": batch["batchId"],
-        "createdBy": batch["createdBy"],
-        "currentOwner": batch["currentOwner"],
-        "status": batch["status"],
-        "riskLevel": batch["riskLevel"],
-        "createdAt": batch["createdAt"],
-        "sourceLocation": batch["sourceLocation"],
-        "notes": batch.get("notes"),
-        "history": batch["history"],
-        "reportedIssue": batch.get("reportedIssue"),
-        "material": {
-            "materialId": mat["materialId"] if mat else batch["materialId"],
-            "materialName": mat["materialName"] if mat else "Unknown Material",
-            "scientificName": mat["scientificName"] if mat else "Unknown Taxonomy"
-        } if mat else None,
-        "identification": ident
-    }
+        raise HTTPException(status_code=404, detail="Pending expert review case not found.")
+    return _build_batch_passport(batch)
 
 @app.post("/api/v1/expert/reviews/{batchId}/decision")
 def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict = Depends(get_current_user)):
-    if current_user["role"] not in ["EXPERT", "ADMIN"]:
-        raise HTTPException(status_code=403, detail="Access denied. Expert role required.")
+    if current_user["role"] != "EXPERT":
+        raise HTTPException(status_code=403, detail="Only an Expert can submit a botanical review decision.")
 
-    batch = db["batches"].find_one({"batchId": batchId})
+    batch = db["batches"].find_one({"batchId": batchId, "status": "PENDING_EXPERT_REVIEW"})
     if not batch:
-        raise HTTPException(status_code=404, detail="Batch passport not found.")
+        raise HTTPException(status_code=404, detail="Pending expert review case not found.")
 
     now_str = datetime.now(timezone.utc).isoformat()
 
     if req.decision == "APPROVE":
-        next_status = "VERIFIED"
+        next_status = batch.get("expertReviewResumeStatus", "READY_FOR_TRANSFER")
         timeline_event = {
             "type": "EXPERT_VERIFIED",
             "actor": current_user["participantId"],
@@ -1076,7 +1410,7 @@ def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict
             "actorRole": current_user["role"],
             "date": now_str,
             "location": current_user["location"],
-            "detail": f"Botanical identification issue reviewed and APPROVED by Expert {current_user['name']}. Notes: {req.notes or 'None'}."
+            "detail": f"Botanical identification issue reviewed and APPROVED by Expert {current_user['name']}. Notes: {req.notes}."
         }
     else:
         next_status = "REJECTED"
@@ -1087,16 +1421,44 @@ def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict
             "actorRole": current_user["role"],
             "date": now_str,
             "location": current_user["location"],
-            "detail": f"Botanical identification issue reviewed and REJECTED by Expert {current_user['name']}. Reason: {req.notes or 'None'}."
+            "detail": f"Botanical identification issue reviewed and REJECTED by Expert {current_user['name']}. Reason: {req.notes}."
         }
 
-    db["batches"].update_one(
-        {"batchId": batchId},
+    verification_record = {
+        "verifiedBy": current_user["participantId"],
+        "actorName": current_user["name"],
+        "actorRole": current_user["role"],
+        "organizationName": current_user["organizationName"],
+        "date": now_str,
+        "location": current_user["location"],
+        "verificationType": "EXPERT_BOTANICAL_REVIEW",
+        "decision": req.decision,
+        "remarks": req.notes,
+        "comments": req.notes,
+    }
+    update_fields = {
+        "status": next_status,
+        "verificationStatus": (
+            batch.get("expertReviewResumeVerificationStatus", "Pending Wholesaler Verification")
+            if req.decision == "APPROVE"
+            else "Rejected by Expert"
+        ),
+        "expertReviewRequired": False,
+        "expertReviewStatus": req.decision,
+        "expertReviewCompletedAt": now_str,
+    }
+    updated = db["batches"].update_one(
+        {"batchId": batchId, "status": "PENDING_EXPERT_REVIEW"},
         {
-            "$set": {"status": next_status},
-            "$push": {"history": timeline_event}
+            "$set": update_fields,
+            "$push": {
+                "history": timeline_event,
+                "verificationRecords": verification_record,
+            },
         }
     )
+    if updated.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Review was already completed or the batch state changed.")
     return {"message": f"Expert review decision ({req.decision}) recorded successfully.", "status": next_status}
 
 # ==========================================

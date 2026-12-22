@@ -101,18 +101,22 @@ export const ExpertReviews: React.FC = () => {
 
               <div className="p-3 bg-slate-50 border border-slate-100 rounded-xl flex flex-col gap-2 max-w-lg text-xs">
                 <div className="flex justify-between">
-                  <span className="font-bold text-slate-500">Disputed Category:</span>
-                  <span className="font-extrabold text-slate-800">{rev.reportedIssue?.reason}</span>
+                  <span className="font-bold text-slate-500">Review trigger:</span>
+                  <span className="font-extrabold text-slate-800">
+                    {rev.reportedIssue?.reason || 'AI confidence / supported-class review'}
+                  </span>
                 </div>
                 <div className="flex flex-col border-t border-slate-200/50 pt-2 mt-1">
-                  <span className="font-bold text-slate-500">Description:</span>
+                  <span className="font-bold text-slate-500">Review details:</span>
                   <p className="text-slate-700 mt-1 leading-relaxed italic">
-                    "{rev.reportedIssue?.description}"
+                    "{rev.reportedIssue?.description || `Confidence: ${rev.identification?.confidence ?? 'unknown'}. Reasons: ${(rev.expertReviewReasons || []).join(', ') || 'manual review requested'}.`}"
                   </p>
                 </div>
                 <div className="flex justify-between mt-2 pt-2 border-t border-slate-200/50 text-[10px] text-slate-400 font-medium">
-                  <span>Flagged By: {rev.reportedIssue?.reportedByName} ({rev.reportedIssue?.reportedByRole})</span>
-                  <span>{new Date(rev.reportedIssue?.createdAt).toLocaleDateString()}</span>
+                  <span>
+                    Source: {rev.sourceLocation || 'Unknown'} · Collector: {rev.createdByInfo?.name || rev.createdBy}
+                  </span>
+                  <span>{new Date(rev.reportedIssue?.createdAt || rev.createdAt).toLocaleDateString()}</span>
                 </div>
               </div>
             </div>
@@ -265,7 +269,9 @@ export const ReviewDetails: React.FC = () => {
               </div>
               <div className="flex flex-col gap-0.5">
                 <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Confidence</span>
-                <span className="text-slate-800 font-bold">{(identification?.confidence * 100).toFixed(1)}%</span>
+                <span className="text-slate-800 font-bold">
+                  {typeof identification?.confidence === 'number' ? `${(identification.confidence * 100).toFixed(1)}%` : 'Unknown'}
+                </span>
               </div>
               <div className="flex flex-col gap-0.5">
                 <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Inference Speed</span>

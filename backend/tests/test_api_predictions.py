@@ -66,6 +66,14 @@ def test_prediction_history_user_isolation():
     collector_token = get_auth_token("collector@ayurverify.com")
     wholesaler_token = get_auth_token("wholesaler@ayurverify.com")
     admin_token = get_auth_token("admin@ayurverify.com")
+    collector_id = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {collector_token}"},
+    ).json()["participantId"]
+    wholesaler_id = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {wholesaler_token}"},
+    ).json()["participantId"]
 
     # Collector history
     col_res = client.get(
@@ -76,7 +84,7 @@ def test_prediction_history_user_isolation():
     col_records = col_res.json()
     assert isinstance(col_records, list)
     for r in col_records:
-        assert r["userId"] == "COL-0001"
+        assert r["userId"] == collector_id
 
     # Wholesaler history
     who_res = client.get(
@@ -87,7 +95,7 @@ def test_prediction_history_user_isolation():
     who_records = who_res.json()
     assert isinstance(who_records, list)
     for r in who_records:
-        assert r["userId"] == "WHO-0001"
+        assert r["userId"] == wholesaler_id
 
     # Admin history (receives all records across the network)
     admin_res = client.get(

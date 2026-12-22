@@ -11,6 +11,11 @@ def get_auth_token(email: str, password: str = "Password123!"):
     assert login_res.status_code == 200
     return login_res.json()["accessToken"]
 
+def get_profile(token: str):
+    profile_res = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert profile_res.status_code == 200
+    return profile_res.json()
+
 def test_admin_summary_access_control():
     collector_token = get_auth_token("collector@ayurverify.com")
     admin_token = get_auth_token("admin@ayurverify.com")
@@ -69,15 +74,22 @@ def test_expert_reviews_authorization():
 def test_report_issue_and_expert_decision_flow():
     wholesaler_token = get_auth_token("wholesaler@ayurverify.com")
     expert_token = get_auth_token("expert@ayurverify.com")
+    wholesaler = get_profile(wholesaler_token)
+    expert = get_profile(expert_token)
 
     test_batch_id = f"AYV-EXP-{secrets.token_hex(4)}"
+    identification_id = f"ID-EXP-{secrets.token_hex(4)}"
     db["batches"].insert_one({
         "batchId": test_batch_id,
-        "identificationId": "ID-EXP-001",
+        "identificationId": identification_id,
         "materialId": "MAT-001",
-        "createdBy": "COL-0001",
-        "currentOwner": "WHO-0001",
-        "status": "TRANSFER_ACCEPTED",
+        "createdBy": "test-collector",
+        "currentOwner": wholesaler["participantId"],
+        "currentOwnerId": wholesaler["participantId"],
+        "journeyParticipants": ["test-collector", wholesaler["participantId"]],
+        "status": "VERIFIED",
+        "verificationStatus": "Verified by Wholesaler",
+        "expertReviewRequired": False,
         "riskLevel": "LOW",
         "createdAt": "2026-08-20T10:00:00Z",
         "sourceLocation": "Ahmedabad",
@@ -118,6 +130,8 @@ def test_report_issue_and_expert_decision_flow():
         # Check cleared status in database
         cleared_batch = db["batches"].find_one({"batchId": test_batch_id})
         assert cleared_batch["status"] == "VERIFIED"
+        assert cleared_batch["verificationRecords"][-1]["decision"] == "APPROVE"
+        assert cleared_batch["verificationRecords"][-1]["verifiedBy"] == expert["participantId"]
 
     finally:
         db["batches"].delete_one({"batchId": test_batch_id})

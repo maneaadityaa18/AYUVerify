@@ -41,13 +41,13 @@ export const Identify: React.FC = () => {
 
     setIsAnalyzing(true);
     
-    // Simulated pipeline loading steps
+    // Live pipeline status shown while the backend performs the real request
     const steps = [
       'Uploading raw crop image...',
-      'Scaling tensor resolution...',
-      'Executing YOLOv8n medicinal material detection...',
-      'Fetching botanical attributes...',
-      'Computing adulteration risk scores...',
+      'Validating image format...',
+      'Executing YOLOv8n detection...',
+      'Fetching botanical metadata...',
+      'Preparing identification results...',
     ];
 
     let currentStepIdx = 0;
@@ -144,7 +144,7 @@ export const Identify: React.FC = () => {
                 <Upload className="h-12 w-12 text-slate-400 mb-4" />
                 <p className="text-sm font-semibold text-slate-700">Select or Drop Raw Crop Photo</p>
                 <p className="text-[10px] text-slate-400 mt-1 max-w-[200px] leading-relaxed">
-                  Supports JPEG, PNG up to 5MB. Photo should focus on a single plant/fruit.
+                  Supports JPEG, PNG, or WebP up to 10MB. Photo should focus on a single plant/fruit.
                 </p>
               </div>
             )}

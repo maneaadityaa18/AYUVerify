@@ -11,8 +11,13 @@ export const transferService = {
     return response.data;
   },
 
-  async acceptTransfer(transferId: string) {
-    const response = await api.post(`/transfers/${transferId}/accept`);
+  async acceptTransfer(transferId: string, verification: {
+    visualIntegrity: boolean;
+    weightMatch: boolean;
+    sealCheck: boolean;
+    remarks: string;
+  }) {
+    const response = await api.post(`/transfers/${transferId}/accept`, verification);
     return response.data;
   },
 

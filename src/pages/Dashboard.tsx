@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import {
   ScanLine,
   Package,
@@ -9,8 +9,6 @@ import {
   Clock,
   ArrowRight,
   ShieldCheck,
-  Check,
-  X,
   FileText,
   ArrowRightLeft,
   ClipboardCheck,
@@ -20,19 +18,14 @@ import { Card } from '../components/Card';
 import { Button } from '../components/Button';
 import { cn } from '../utils/cn';
 import { useAuth } from '../context/AuthContext';
-import { useUI } from '../context/UIContext';
 import { dashboardService } from '../services/dashboardService';
 import { transferService } from '../services/transferService';
 import { batchService } from '../services/batchService';
-import { getFriendlyErrorMessage } from '../services/api';
 
 export const Dashboard: React.FC = () => {
   const { user } = useAuth();
   const currentRole = user?.role || 'COLLECTOR';
   const navigate = useNavigate();
-  const { showToast } = useUI();
-  const queryClient = useQueryClient();
-
   const { data: summary, isLoading } = useQuery({
     queryKey: ['dashboardSummary'],
     queryFn: () => dashboardService.getSummary(),
@@ -53,29 +46,6 @@ export const Dashboard: React.FC = () => {
     enabled: currentRole !== 'COLLECTOR' && currentRole !== 'EXPERT' && currentRole !== 'ADMIN',
     refetchInterval: 8000,
   });
-
-  // Mutation: Accept transfer request
-  const acceptMutation = useMutation({
-    mutationFn: (transferId: string) => transferService.acceptTransfer(transferId),
-    onSuccess: (_, transferId) => {
-      const req = incomingRequests.find((r: any) => r.transferId === transferId);
-      queryClient.invalidateQueries({ queryKey: ['incomingTransfers'] });
-      queryClient.invalidateQueries({ queryKey: ['batches'] });
-      queryClient.invalidateQueries({ queryKey: ['dashboardSummary'] });
-      showToast(`Handoff accepted successfully!`, 'success');
-      if (req) {
-        navigate(`/app/batches/${req.batchId}`);
-      }
-    },
-    onError: (err) => {
-      const friendlyMsg = getFriendlyErrorMessage(err);
-      showToast(friendlyMsg, 'error');
-    }
-  });
-
-  const handleAccept = (transferId: string) => {
-    acceptMutation.mutate(transferId);
-  };
 
   const getStats = () => {
     if (isLoading) {
@@ -284,21 +254,10 @@ export const Dashboard: React.FC = () => {
                           <Button
                             variant="primary"
                             size="sm"
-                            onClick={() => handleAccept(req.transferId)}
-                            isLoading={acceptMutation.isPending && acceptMutation.variables === req.transferId}
+                            onClick={() => navigate('/app/incoming')}
                             className="flex-1 sm:flex-initial text-[10px] px-2.5 py-1.5 font-bold gap-1"
                           >
-                            <Check className="h-3.5 w-3.5" />
-                            Accept
-                          </Button>
-                          <Button
-                            variant="danger"
-                            size="sm"
-                            onClick={() => navigate('/app/incoming')}
-                            className="flex-1 sm:flex-initial text-[10px] px-2.5 py-1.5 font-bold gap-1 bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-100"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                            Reject
+                            Review & Verify
                           </Button>
                         </div>
                       </div>

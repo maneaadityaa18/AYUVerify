@@ -18,7 +18,7 @@ interface AuthContextType {
   user: UserProfile | null;
   isAuthenticated: boolean;
   isLoading: boolean;
-  login: (credentials: { email: string; password: string }) => Promise<void>;
+  login: (credentials: { email: string; password: string }) => Promise<UserProfile>;
   logout: () => void;
 }
 
@@ -58,6 +58,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       localStorage.setItem('ayurverify_token', response.accessToken);
       setToken(response.accessToken);
       setUser(response.user);
+      return response.user;
     } finally {
       setIsLoading(false);
     }

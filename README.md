@@ -1,8 +1,8 @@
 # 🌿 AyurVerify
 
-**AI-Powered Botanical Authentication & Supply Chain Ledger for Ayurvedic Raw Materials**
+**AI-Powered Botanical Authentication & Supply Chain Traceability for Ayurvedic Raw Materials**
 
-AyurVerify combines YOLOv8 computer vision with a role-based supply chain ledger to authenticate medicinal plant materials in real time. Collectors photograph raw crops, AI identifies the species with confidence scores, and a digital passport follows the batch from Collector → Wholesaler → Distributor → Manufacturer — every handoff cryptographically logged and publicly verifiable.
+AyurVerify combines YOLOv8 computer vision with a role-based supply-chain workflow to support medicinal plant material authentication. Collectors photograph raw crops, AI identifies supported species with confidence scores, and a batch passport follows custody from Collector → Wholesaler → Distributor → Manufacturer. Custody and verification events are stored in MongoDB; the current implementation is not a cryptographically immutable ledger.
 
 ---
 
@@ -11,12 +11,12 @@ AyurVerify combines YOLOv8 computer vision with a role-based supply chain ledger
 | Feature | Description |
 |---|---|
 | 🤖 **AI Species Detection** | YOLOv8n model identifies Aloevera, Amla & more from uploaded crop images |
-| 📦 **Digital Batch Passport** | Immutable batch records with QR code public lookup |
-| 🔗 **Supply Chain Ledger** | Role-enforced custody handoffs (Collector → Wholesaler → Distributor → Manufacturer) |
+| 📦 **Digital Batch Passport** | Traceable batch records with public batch-ID lookup |
+| 🔗 **Supply Chain Workflow** | Role-enforced custody handoffs (Collector → Wholesaler → Distributor → Manufacturer) |
 | 🔬 **Expert Review System** | High-risk batches escalated to botanists for manual review |
 | 🛡️ **Secure Auth** | JWT bearer tokens, bcrypt password hashing, role-based access control |
 | 📊 **Admin Dashboard** | System metrics, user management, analytics |
-| 🌐 **Public QR Passport** | Any consumer can verify batch provenance without login |
+| 🌐 **Public Batch Lookup** | Public lookup of safe batch metadata without login |
 
 ---
 
@@ -31,7 +31,7 @@ AyurVerify/
 │   │   ├── database.py       # MongoDB connection + idempotent seeding
 │   │   ├── security.py       # JWT, bcrypt hashing helpers
 │   │   └── config.py         # Environment-based settings
-│   └── tests/                # pytest test suite (36 tests)
+│   └── tests/                # pytest test suite (44 tests)
 ├── src/                      # React + TypeScript frontend (Vite)
 │   ├── pages/                # Role-aware pages (Collector, Expert, Admin)
 │   ├── components/           # Reusable UI components
@@ -45,9 +45,9 @@ AyurVerify/
 
 **Tech Stack:**
 - **Backend:** FastAPI · MongoDB (PyMongo) · JWT (HS256) · bcrypt · Ultralytics YOLOv8 · OpenCV
-- **Frontend:** React 18 · TypeScript · Vite · TailwindCSS · React Query · React Router v6 · Axios
+- **Frontend:** React 19 · TypeScript · Vite · TailwindCSS · React Query · React Router v7 · Axios
 - **ML:** YOLOv8n fine-tuned on Ayurvedic botanical imagery (Aloevera, Amla)
-- **Testing:** pytest · FastAPI TestClient · 36 tests, 100% pass rate
+- **Testing:** pytest · FastAPI TestClient · 44 backend tests; Vitest · 3 frontend tests
 
 ---
 
@@ -128,14 +128,17 @@ python -m pytest -q
 python -m pytest -vv
 ```
 
-**36 tests · 100% pass rate** covering:
+**44 backend tests · 100% pass rate** covering:
 - Authentication (login, JWT validation, registration, admin escalation prevention)
 - Role-based access control enforcement
 - Batch lifecycle (creation, verification, transfer, custody)
+- Complete Collector-to-Manufacturer lifecycle, rejection, Expert review, and concurrent transfer handling
 - AI prediction pipeline (upload validation, extension whitelisting, size limits)
 - Supply-chain transfer integrity (ordering, double-accept prevention)
 - Model validation (Pydantic schemas, field constraints)
 - Security utilities (password hashing, JWT lifecycle)
+
+Frontend checks: `npm run build`, `npm run lint`, and `npm test` (3 tests).
 
 ---
 
@@ -160,22 +163,22 @@ COLLECTOR
   → transfers to WHOLESALER (pending acceptance)
 
 WHOLESALER
-  → accepts handoff
-  → verifies physical packaging (visual, weight, seal)
+  → physically checks the material, package weight, and seal
+  → accepts or rejects the pending handoff with remarks
   → transfers to DISTRIBUTOR
 
 DISTRIBUTOR
-  → accepts handoff
-  → verifies batch
+  → physically checks the material, package weight, and seal
+  → accepts or rejects the pending handoff with remarks
   → transfers to MANUFACTURER
 
 MANUFACTURER
-  → accepts final delivery
-  → marks batch COMPLETED
+  → physically checks the material, package weight, and seal
+  → accepts final delivery and marks batch COMPLETED, or rejects it
 
-EXPERT (any stage)
-  → reviews flagged batches
-  → submits APPROVE / REJECT decisions
+EXPERT
+  → reviews low-confidence, unsupported, or escalated batches
+  → submits a remarked APPROVE / REJECT decision without changing custody
 
 ADMIN
   → system oversight, user management, analytics
@@ -217,7 +220,7 @@ Full interactive docs available at `http://localhost:8000/docs` (Swagger UI).
 | POST | `/api/v1/batches/{id}/transfer` | Initiate supply chain handoff | Required |
 | POST | `/api/v1/transfers/{id}/accept` | Accept incoming handoff | Required |
 | POST | `/api/v1/transfers/{id}/reject` | Reject incoming handoff | Required |
-| GET | `/api/v1/public/batches/{id}` | Public QR batch passport | Public |
+| GET | `/api/v1/public/batches/{id}` | Public batch passport lookup | Public |
 | GET | `/api/v1/expert/reviews` | List batches pending review | EXPERT/ADMIN |
 | POST | `/api/v1/expert/reviews/{id}/decision` | Submit expert decision | EXPERT/ADMIN |
 | GET | `/api/v1/admin/summary` | System metrics | ADMIN |

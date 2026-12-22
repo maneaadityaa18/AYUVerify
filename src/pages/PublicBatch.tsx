@@ -62,7 +62,7 @@ export const PublicBatch: React.FC = () => {
           <div className="border-b border-slate-100 pb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
-                Digital Passport Passport
+                Digital Batch Passport
               </span>
               <h1 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight mt-1">
                 {batchData.batchId}
