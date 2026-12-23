@@ -24,7 +24,7 @@ export const ToastContainer: FC = () => {
 
   return (
     <div
-      className="fixed bottom-5 right-5 z-[100] flex flex-col gap-3 max-w-sm w-full pointer-events-none"
+      className="fixed bottom-5 right-5 z-[100] flex flex-col gap-3 w-[calc(100vw-2.5rem)] max-w-sm pointer-events-none"
       role="presentation"
     >
       {toasts.map((toast) => {

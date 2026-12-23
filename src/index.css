@@ -9,6 +9,10 @@
     @apply bg-ayur-slate-50 text-ayur-slate-900 font-sans antialiased selection:bg-ayur-green-100 selection:text-ayur-green-800;
   }
 
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-ayur-green-700;
+  }
+
   /* Custom scrollbars */
   ::-webkit-scrollbar {
     width: 6px;
@@ -22,6 +26,17 @@
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
 @layer components {
   .btn-primary {
     @apply bg-ayur-green-600 hover:bg-ayur-green-700 text-white font-medium px-4 py-2 rounded-lg transition-all focus:ring-2 focus:ring-offset-2 focus:ring-ayur-green-500 outline-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;
@@ -32,7 +47,7 @@
   }
   
   .btn-accent {
-    @apply bg-ayur-gold-500 hover:bg-ayur-gold-600 text-white font-medium px-4 py-2 rounded-lg transition-all focus:ring-2 focus:ring-offset-2 focus:ring-ayur-gold-500 outline-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;
+    @apply bg-ayur-gold-500 hover:bg-ayur-gold-600 text-ayur-slate-950 font-medium px-4 py-2 rounded-lg transition-all focus:ring-2 focus:ring-offset-2 focus:ring-ayur-gold-500 outline-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;
   }
 
   .card-premium {

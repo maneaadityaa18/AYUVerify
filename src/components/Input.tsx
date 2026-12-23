@@ -35,7 +35,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             type={type}
             ref={ref}
             className={cn(
-              "w-full bg-white border border-ayur-slate-200 rounded-lg px-3.5 py-2 text-sm text-ayur-slate-900 placeholder:text-ayur-slate-400 focus:outline-none focus:ring-2 focus:ring-ayur-green-500 focus:border-transparent transition-all",
+              "w-full min-h-11 bg-white border border-ayur-slate-200 rounded-lg px-3.5 py-2 text-sm text-ayur-slate-900 placeholder:text-ayur-slate-500 focus:outline-none focus:ring-2 focus:ring-ayur-green-500 focus:border-transparent transition-all",
               error && "border-red-500 focus:ring-red-500",
               className
             )}
@@ -48,7 +48,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
           <span
             id={errorId}
             role="alert"
-            className="text-xs text-red-500 font-medium animate-fade-in"
+            className="text-xs text-red-700 font-medium animate-fade-in"
           >
             {error}
           </span>

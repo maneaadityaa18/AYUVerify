@@ -91,12 +91,12 @@ export const Identify: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Upload & Bounding Box Viewer Column */}
         <div className="lg:col-span-7 flex flex-col gap-6">
-          <Card className="p-6 flex flex-col gap-5 text-center items-center justify-center min-h-[380px]">
+          <Card className="p-4 sm:p-6 flex flex-col gap-5 text-center items-center justify-center min-h-[380px]" aria-busy={isAnalyzing}>
             {selectedImage ? (
               <div className="relative w-full overflow-hidden bg-slate-100 border border-slate-100 rounded-2xl shadow-sm">
                 <img
                   src={selectedImage}
-                  alt="Uploaded material preview"
+                  alt={`Uploaded crop material: ${imageFile?.name || 'image preview'}`}
                   className={cn(
                     "w-full h-auto block transition-all",
                     isAnalyzing && "blur-xs brightness-75 duration-300"
@@ -131,11 +131,11 @@ export const Identify: React.FC = () => {
 
                 {isAnalyzing && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/50 text-white gap-3 p-4">
-                    <svg className="animate-spin h-8 w-8 text-emerald-400" fill="none" viewBox="0 0 24 24">
+                    <svg className="animate-spin h-8 w-8 text-emerald-400" fill="none" viewBox="0 0 24 24" aria-hidden="true">
                       <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                     </svg>
-                    <p className="text-xs font-bold tracking-wide animate-pulse text-emerald-300">{analysisStep}</p>
+                    <p role="status" aria-live="polite" className="text-sm font-bold tracking-wide animate-pulse text-white">{analysisStep}</p>
                   </div>
                 )}
               </div>
@@ -143,7 +143,7 @@ export const Identify: React.FC = () => {
               <div className="flex flex-col items-center justify-center p-12 border-2 border-dashed border-slate-200 rounded-2xl w-full flex-grow bg-slate-50/50">
                 <Upload className="h-12 w-12 text-slate-400 mb-4" />
                 <p className="text-sm font-semibold text-slate-700">Select or Drop Raw Crop Photo</p>
-                <p className="text-[10px] text-slate-400 mt-1 max-w-[200px] leading-relaxed">
+                <p className="text-xs text-slate-600 mt-1 max-w-[240px] leading-relaxed">
                   Supports JPEG, PNG, or WebP up to 10MB. Photo should focus on a single plant/fruit.
                 </p>
               </div>
@@ -155,13 +155,13 @@ export const Identify: React.FC = () => {
                 accept="image/*"
                 id="image-file"
                 onChange={handleImageUpload}
-                className="hidden"
+                className="peer sr-only"
                 disabled={isAnalyzing}
               />
               <label
                 htmlFor="image-file"
                 className={cn(
-                  "btn-secondary flex-1 flex items-center justify-center gap-2 text-xs py-2.5 cursor-pointer font-bold select-none border border-slate-200 hover:bg-slate-50 transition-colors rounded-xl",
+                  "btn-secondary flex-1 min-h-11 flex items-center justify-center gap-2 text-xs py-2.5 cursor-pointer font-bold select-none border border-slate-200 hover:bg-slate-50 transition-colors rounded-xl peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-ayur-green-700",
                   isAnalyzing && "opacity-50 pointer-events-none"
                 )}
               >
@@ -236,23 +236,23 @@ export const Identify: React.FC = () => {
 
                   {/* Scientific detail list */}
                   <div className="flex flex-col gap-4 text-xs font-semibold text-slate-600 border-t border-slate-100 pt-4">
-                    <div className="flex justify-between border-b border-slate-50 pb-2">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4 border-b border-slate-50 pb-2">
                       <span>Scientific Name</span>
                       <span className="text-slate-900 font-bold italic">{result.material.scientificName}</span>
                     </div>
-                    <div className="flex justify-between border-b border-slate-50 pb-2">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4 border-b border-slate-50 pb-2">
                       <span>Inference Latency</span>
                       <span className="text-slate-900 font-bold">{result.inference_time_ms} ms</span>
                     </div>
-                    <div className="flex justify-between border-b border-slate-50 pb-2">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4 border-b border-slate-50 pb-2">
                       <span>Accelerator Device</span>
                       <span className="text-slate-900 font-extrabold uppercase text-[10px] px-2 py-0.5 rounded bg-slate-100 border border-slate-200">{result.device}</span>
                     </div>
-                    <div className="flex justify-between border-b border-slate-50 pb-2">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4 border-b border-slate-50 pb-2">
                       <span>Image Quality Indicator</span>
                       <span className="text-slate-900 font-bold text-emerald-600">{result.imageQuality}</span>
                     </div>
-                    <div className="flex justify-between border-b border-slate-50 pb-2">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4 border-b border-slate-50 pb-2">
                       <span>Identification Code</span>
                       <span className="text-slate-900 font-mono font-bold">{result.identificationId}</span>
                     </div>

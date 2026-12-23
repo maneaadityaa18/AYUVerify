@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -37,6 +37,58 @@ export const AppLayout: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const closeMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(max-width: 767px)');
+    const updateIsMobile = () => setIsMobile(mediaQuery.matches);
+    updateIsMobile();
+    mediaQuery.addEventListener('change', updateIsMobile);
+    return () => mediaQuery.removeEventListener('change', updateIsMobile);
+  }, []);
+
+  useEffect(() => {
+    if (!isMobile || !mobileMenuOpen) return;
+
+    const previouslyFocused = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    closeMenuButtonRef.current?.focus();
+
+    const handleMenuKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileMenuOpen(false);
+        return;
+      }
+
+      if (event.key !== 'Tab' || !sidebarRef.current) return;
+      const focusableElements = Array.from(
+        sidebarRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusableElements.length === 0) return;
+
+      const firstElement = focusableElements[0];
+      const lastElement = focusableElements[focusableElements.length - 1];
+      if (event.shiftKey && document.activeElement === firstElement) {
+        lastElement.focus();
+        event.preventDefault();
+      } else if (!event.shiftKey && document.activeElement === lastElement) {
+        firstElement.focus();
+        event.preventDefault();
+      }
+    };
+
+    document.addEventListener('keydown', handleMenuKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleMenuKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [isMobile, mobileMenuOpen]);
   
   const currentRole = user?.role || 'COLLECTOR';
   const dashboardPath =
@@ -122,6 +174,12 @@ export const AppLayout: React.FC = () => {
 
   return (
     <div className="min-h-screen flex bg-slate-50">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-lg focus:bg-white focus:px-4 focus:py-3 focus:font-semibold focus:text-slate-900 focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       <ToastContainer />
       
       {/* Mobile Sidebar Overlay */}
@@ -135,6 +193,13 @@ export const AppLayout: React.FC = () => {
 
       {/* Sidebar - Desktop & Mobile */}
       <aside
+        id="app-sidebar"
+        ref={sidebarRef}
+        role={isMobile ? 'dialog' : undefined}
+        aria-label={isMobile ? 'Navigation menu' : 'Application sidebar'}
+        aria-modal={isMobile && mobileMenuOpen ? true : undefined}
+        aria-hidden={isMobile && !mobileMenuOpen}
+        inert={isMobile && !mobileMenuOpen}
         className={cn(
           "fixed inset-y-0 left-0 z-40 flex flex-col w-64 bg-white border-r border-slate-100 transform transition-transform duration-300 md:translate-x-0 md:static shrink-0",
           mobileMenuOpen ? "translate-x-0" : "-translate-x-full",
@@ -152,11 +217,12 @@ export const AppLayout: React.FC = () => {
             </span>
           </Link>
           <button
+            ref={closeMenuButtonRef}
             onClick={() => setMobileMenuOpen(false)}
-            className="md:hidden p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-50 transition-colors"
+            className="md:hidden min-h-11 min-w-11 flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-700 hover:bg-slate-50 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700"
             aria-label="Close sidebar"
           >
-            <X className="h-5 w-5" />
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
@@ -176,7 +242,7 @@ export const AppLayout: React.FC = () => {
         </div>
 
         {/* Sidebar Nav Links */}
-        <nav className="flex-1 overflow-y-auto px-4 py-6 flex flex-col gap-1">
+        <nav aria-label="Primary" className="flex-1 overflow-y-auto px-4 py-6 flex flex-col gap-1">
           {navItems.map((item) => {
             const active = isLinkActive(item.path);
             return (
@@ -184,8 +250,9 @@ export const AppLayout: React.FC = () => {
                 key={item.label}
                 to={item.path}
                 onClick={() => setMobileMenuOpen(false)}
+                aria-current={active ? 'page' : undefined}
                 className={cn(
-                  "flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all group focus:ring-2 focus:ring-slate-300 outline-none",
+                  "flex min-h-11 items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold transition-all group focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700",
                   active
                     ? "bg-ayur-green-50 text-ayur-green-700"
                     : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
@@ -209,9 +276,9 @@ export const AppLayout: React.FC = () => {
         <div className="p-4 border-t border-slate-100 shrink-0">
           <button
             onClick={handleLogout}
-            className="flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm font-semibold text-rose-600 hover:bg-rose-50/50 hover:text-rose-700 transition-colors focus:ring-2 focus:ring-rose-200 outline-none"
+            className="flex min-h-11 items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm font-semibold text-rose-700 hover:bg-rose-50/50 hover:text-rose-800 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700"
           >
-            <LogOut className="h-5 w-5 text-rose-500" />
+            <LogOut className="h-5 w-5 text-rose-600" aria-hidden="true" />
             Sign Out
           </button>
         </div>
@@ -220,17 +287,25 @@ export const AppLayout: React.FC = () => {
       {/* Main Container wrapper */}
       <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
         {/* Top Header */}
-        <header className="h-16 bg-white border-b border-slate-100 px-6 flex items-center justify-between shrink-0">
+        <header className="h-16 bg-white border-b border-slate-100 px-4 sm:px-6 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-4">
             <button
+              ref={menuButtonRef}
               onClick={() => {
-                toggleSidebar();
-                setMobileMenuOpen(true);
+                if (isMobile) {
+                  setMobileMenuOpen((open) => !open);
+                } else {
+                  toggleSidebar();
+                }
               }}
-              className="p-1 rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700 outline-none focus:ring-2 focus:ring-slate-300"
-              aria-label="Toggle sidebar menu"
+              className="min-h-11 min-w-11 flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700"
+              aria-label={isMobile
+                ? (mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu')
+                : (sidebarOpen ? 'Hide sidebar' : 'Show sidebar')}
+              aria-expanded={isMobile ? mobileMenuOpen : sidebarOpen}
+              aria-controls="app-sidebar"
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
             <div className="hidden sm:flex items-center gap-2 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-100">
               <span className="text-[10px] uppercase font-bold tracking-wider text-slate-500 select-none">
@@ -247,16 +322,18 @@ export const AppLayout: React.FC = () => {
             <div className="relative">
               <button
                 onClick={() => setNotificationsOpen(!notificationsOpen)}
-                className="p-2 rounded-lg text-slate-400 hover:bg-slate-50 hover:text-slate-600 relative outline-none focus:ring-2 focus:ring-slate-300"
+                className="min-h-11 min-w-11 p-2 rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-800 relative focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700"
                 aria-label="View notifications"
+                aria-expanded={notificationsOpen}
+                aria-controls="notifications-panel"
               >
-                <Bell className="h-5 w-5" />
-                <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-ayur-gold-500 ring-2 ring-white" />
+                <Bell className="h-5 w-5" aria-hidden="true" />
+                <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-ayur-gold-500 ring-2 ring-white" aria-hidden="true" />
               </button>
               {notificationsOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setNotificationsOpen(false)} />
-                  <div className="absolute right-0 mt-2 z-50 w-80 bg-white rounded-xl border border-slate-100 shadow-xl overflow-hidden">
+                  <div id="notifications-panel" className="absolute right-0 mt-2 z-50 w-[min(20rem,calc(100vw-2rem))] bg-white rounded-xl border border-slate-100 shadow-xl overflow-hidden">
                     <div className="px-4 py-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-800">Notifications</span>
                       <span className="text-[10px] bg-ayur-gold-100 text-ayur-gold-800 px-1.5 py-0.5 rounded font-bold">1 New</span>
@@ -277,17 +354,20 @@ export const AppLayout: React.FC = () => {
             <div className="relative">
               <button
                 onClick={() => setProfileMenuOpen(!profileMenuOpen)}
-                className="flex items-center gap-2 hover:bg-slate-50 p-1.5 rounded-lg transition-colors outline-none focus:ring-2 focus:ring-slate-300"
+                className="min-h-11 min-w-11 flex items-center gap-2 hover:bg-slate-50 p-1.5 rounded-lg transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700"
+                aria-label="Open profile menu"
+                aria-expanded={profileMenuOpen}
+                aria-controls="profile-menu"
               >
                 <div className="h-7 w-7 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 font-bold text-xs select-none">
                   {userInitials}
                 </div>
-                <ChevronDown className="h-4 w-4 text-slate-400 hidden sm:inline" />
+                <ChevronDown className="h-4 w-4 text-slate-500 hidden sm:inline" aria-hidden="true" />
               </button>
               {profileMenuOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setProfileMenuOpen(false)} />
-                  <div className="absolute right-0 mt-2 z-50 w-48 bg-white rounded-lg border border-slate-100 shadow-xl py-1 text-xs">
+                  <div id="profile-menu" className="absolute right-0 mt-2 z-50 w-48 bg-white rounded-lg border border-slate-100 shadow-xl py-1 text-xs">
                     <Link
                       to="/app/profile"
                       onClick={() => setProfileMenuOpen(false)}
@@ -315,7 +395,7 @@ export const AppLayout: React.FC = () => {
         </header>
 
         {/* Content Body */}
-        <main className="flex-1 overflow-y-auto p-6 md:p-8">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 focus:outline-none">
           <Outlet context={{ currentRole }} />
         </main>
       </div>

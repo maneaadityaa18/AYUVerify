@@ -18,12 +18,12 @@ export const Button: FC<ButtonProps> = ({
   disabled,
   ...props
 }) => {
-  const baseStyles = 'inline-flex items-center justify-center font-medium transition-all focus:ring-2 focus:ring-offset-2 outline-none rounded-lg active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none disabled:active:scale-100';
+  const baseStyles = 'inline-flex min-h-11 items-center justify-center font-medium transition-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700 rounded-lg active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none disabled:active:scale-100';
   
   const variants = {
     primary: 'bg-ayur-green-600 hover:bg-ayur-green-700 text-white focus:ring-ayur-green-500',
     secondary: 'bg-white border border-ayur-slate-200 text-ayur-slate-700 hover:bg-ayur-slate-50 focus:ring-ayur-slate-500',
-    accent: 'bg-ayur-gold-500 hover:bg-ayur-gold-600 text-white focus:ring-ayur-gold-500',
+    accent: 'bg-ayur-gold-500 hover:bg-ayur-gold-600 text-ayur-slate-950 focus:ring-ayur-gold-700',
     danger: 'bg-red-600 hover:bg-red-700 text-white focus:ring-red-500',
     ghost: 'text-ayur-slate-600 hover:bg-ayur-slate-100 hover:text-ayur-slate-900 focus:ring-ayur-slate-400',
   };
