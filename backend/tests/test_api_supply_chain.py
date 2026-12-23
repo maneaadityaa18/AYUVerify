@@ -120,6 +120,13 @@ def test_complete_collector_to_manufacturer_lifecycle(create_test_batch):
     assert created["batchId"].startswith("AYV-2026-")
     assert created["currentOwner"] == collector["participantId"]
     assert created["status"] == "READY_FOR_TRANSFER"
+    creation_event = created["history"][0]
+    assert creation_event["eventId"]
+    assert creation_event["actorOrganization"] == collector["organizationName"]
+    assert creation_event["fromStatus"] is None
+    assert creation_event["toStatus"] == "READY_FOR_TRANSFER"
+    assert creation_event["fromCustodian"] is None
+    assert creation_event["toCustodian"] == collector["participantId"]
 
     outsider_detail = client.get(
         f"/api/v1/batches/{batch_id}",
@@ -148,6 +155,15 @@ def test_complete_collector_to_manufacturer_lifecycle(create_test_batch):
     assert batch["currentOwner"] == collector["participantId"]
     assert batch["currentOwnerId"] == collector["participantId"]
     assert batch["status"] == "TRANSFER_PENDING"
+    transfer_event = next(
+        event for event in batch["history"] if event.get("transferId") == first_transfer_id
+    )
+    assert transfer_event["type"] == "TRANSFER_REQUESTED"
+    assert transfer_event["fromStatus"] == "READY_FOR_TRANSFER"
+    assert transfer_event["toStatus"] == "TRANSFER_PENDING"
+    assert transfer_event["fromCustodian"] == collector["participantId"]
+    assert transfer_event["toCustodian"] == collector["participantId"]
+    assert transfer_event["intendedCustodian"] == wholesaler["participantId"]
     first_transfer = db["transfers"].find_one({"transferId": first_transfer_id})
     assert first_transfer["senderRole"] == "COLLECTOR"
     assert first_transfer["recipientRole"] == "WHOLESALER"
@@ -193,6 +209,15 @@ def test_complete_collector_to_manufacturer_lifecycle(create_test_batch):
     assert batch["verificationStatus"] == "Verified by Wholesaler"
     assert batch["verificationRecords"][-1]["decision"] == "ACCEPTED"
     assert db["transfers"].find_one({"transferId": first_transfer_id})["status"] == "ACCEPTED"
+    acceptance_event = next(
+        event for event in batch["history"] if event.get("type") == "TRANSFER_ACCEPTED"
+    )
+    assert acceptance_event["eventId"] != transfer_event["eventId"]
+    assert acceptance_event["transferId"] == first_transfer_id
+    assert acceptance_event["fromStatus"] == "TRANSFER_PENDING"
+    assert acceptance_event["toStatus"] == "VERIFIED"
+    assert acceptance_event["fromCustodian"] == collector["participantId"]
+    assert acceptance_event["toCustodian"] == wholesaler["participantId"]
 
     # Wholesaler -> Distributor -> Manufacturer, with physical checks at each stop.
     second_transfer_id = send_transfer(batch_id, wholesaler_token, distributor)
@@ -210,6 +235,9 @@ def test_complete_collector_to_manufacturer_lifecycle(create_test_batch):
     assert final_batch["currentOwnerId"] == manufacturer["participantId"]
     assert final_batch["status"] == "COMPLETED"
     assert final_batch["verificationStatus"] == "Verified by Manufacturer — Supply Chain Completed"
+    event_ids = [event["eventId"] for event in final_batch["history"]]
+    assert len(event_ids) == len(set(event_ids))
+    assert all(event.get("actorOrganization") for event in final_batch["history"])
     assert [record["actorRole"] for record in final_batch["verificationRecords"] if record.get("verificationType") == "TRANSFER_ACCEPTANCE"] == [
         "WHOLESALER", "DISTRIBUTOR", "MANUFACTURER"
     ]
@@ -256,6 +284,13 @@ def test_rejection_terminates_batch_at_each_recipient_stage(create_test_batch, r
             assert batch["currentOwner"] == sender["participantId"]
             assert batch["status"] == "REJECTED"
             assert batch["verificationRecords"][-1]["decision"] == "REJECTED"
+            rejection_event = batch["history"][-1]
+            assert rejection_event["eventId"]
+            assert rejection_event["transferId"] == transfer_id
+            assert rejection_event["fromStatus"] == "TRANSFER_PENDING"
+            assert rejection_event["toStatus"] == "REJECTED"
+            assert rejection_event["fromCustodian"] == sender["participantId"]
+            assert rejection_event["toCustodian"] == sender["participantId"]
             assert db["transfers"].find_one({"transferId": transfer_id})["status"] == "REJECTED"
 
             next_role = ["DISTRIBUTOR", "MANUFACTURER", "COLLECTOR"][stage_number - 1]
@@ -331,6 +366,12 @@ def test_low_confidence_requires_expert_decision_and_preserves_custody(create_te
     assert after["verificationRecords"][-1]["verifiedBy"] == expert["participantId"]
     assert after["verificationRecords"][-1]["decision"] == "APPROVE"
     assert after["expertReviewRequired"] is False
+    expert_event = after["history"][-1]
+    assert expert_event["type"] == "EXPERT_VERIFIED"
+    assert expert_event["fromStatus"] == "PENDING_EXPERT_REVIEW"
+    assert expert_event["toStatus"] == "READY_FOR_TRANSFER"
+    assert expert_event["fromCustodian"] == collector["participantId"]
+    assert expert_event["toCustodian"] == collector["participantId"]
 
 
 def test_concurrent_acceptance_only_transfers_custody_once(create_test_batch):

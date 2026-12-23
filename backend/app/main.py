@@ -104,6 +104,42 @@ SUPPLY_CHAIN_NEXT_ROLE = {
 }
 
 
+def _build_batch_event(
+    event_type: str,
+    actor: dict,
+    occurred_at: str,
+    detail: str,
+    *,
+    from_status: Optional[str],
+    to_status: Optional[str],
+    from_custodian: Optional[str],
+    to_custodian: Optional[str],
+    transfer_id: Optional[str] = None,
+    intended_custodian: Optional[str] = None,
+    location: Optional[str] = None,
+) -> dict:
+    event = {
+        "eventId": secrets.token_hex(16).upper(),
+        "type": event_type,
+        "actor": actor["participantId"],
+        "actorName": actor.get("name"),
+        "actorRole": actor.get("role"),
+        "actorOrganization": actor.get("organizationName"),
+        "date": occurred_at,
+        "location": location if location is not None else actor.get("location"),
+        "fromStatus": from_status,
+        "toStatus": to_status,
+        "fromCustodian": from_custodian,
+        "toCustodian": to_custodian,
+        "detail": detail,
+    }
+    if transfer_id:
+        event["transferId"] = transfer_id
+    if intended_custodian:
+        event["intendedCustodian"] = intended_custodian
+    return event
+
+
 def _allocate_batch_id() -> str:
     try:
         counter = db["counters"].find_one_and_update(
@@ -575,16 +611,19 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
     batch_id = _allocate_batch_id()
 
     now_str = datetime.now(timezone.utc).isoformat()
+    initial_status = "PENDING_EXPERT_REVIEW" if requires_expert_review else "READY_FOR_TRANSFER"
     initial_history = [
-        {
-            "type": "BATCH_CREATED",
-            "actor": current_user["participantId"],
-            "actorName": current_user["name"],
-            "actorRole": current_user["role"],
-            "date": now_str,
-            "location": req.sourceLocation,
-            "detail": f"Batch initialized at {req.sourceLocation} by Collector {current_user['name']} ({current_user['organizationName']})."
-        }
+        _build_batch_event(
+            "BATCH_CREATED",
+            current_user,
+            now_str,
+            f"Batch initialized at {req.sourceLocation} by Collector {current_user['name']} ({current_user['organizationName']}).",
+            from_status=None,
+            to_status=initial_status,
+            from_custodian=None,
+            to_custodian=current_user["participantId"],
+            location=req.sourceLocation,
+        )
     ]
     initial_verification = [
         {
@@ -601,15 +640,19 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
         }
     ]
     if requires_expert_review:
-        initial_history.append({
-            "type": "EXPERT_REVIEW_REQUIRED",
-            "actor": current_user["participantId"],
-            "actorName": current_user["name"],
-            "actorRole": current_user["role"],
-            "date": now_str,
-            "location": req.sourceLocation,
-            "detail": f"Expert review required before transfer: {', '.join(review_reasons)}.",
-        })
+        initial_history.append(
+            _build_batch_event(
+                "EXPERT_REVIEW_REQUIRED",
+                current_user,
+                now_str,
+                f"Expert review required before transfer: {', '.join(review_reasons)}.",
+                from_status=initial_status,
+                to_status=initial_status,
+                from_custodian=current_user["participantId"],
+                to_custodian=current_user["participantId"],
+                location=req.sourceLocation,
+            )
+        )
 
     batch_doc = {
         "batchId": batch_id,
@@ -619,7 +662,7 @@ def create_batch(req: BatchCreate, current_user: dict = Depends(get_current_user
         "currentOwner": current_user["participantId"],
         "currentOwnerId": current_user["participantId"],
         "journeyParticipants": [current_user["participantId"]],
-        "status": "PENDING_EXPERT_REVIEW" if requires_expert_review else "READY_FOR_TRANSFER",
+        "status": initial_status,
         "verificationStatus": "Pending Expert Review" if requires_expert_review else "Pending Wholesaler Verification",
         "expertReviewRequired": requires_expert_review,
         "expertReviewResumeStatus": "READY_FOR_TRANSFER",
@@ -733,19 +776,20 @@ def verify_received_batch(batchId: str, req: BatchVerify, current_user: dict = D
         "comments": req.comments or ""
     }
 
-    verification_event = {
-        "type": "BATCH_VERIFIED",
-        "actor": current_user["participantId"],
-        "actorName": current_user["name"],
-        "actorRole": current_user["role"],
-        "date": now_str,
-        "location": current_user["location"],
-        "detail": f"Physical packaging inspected by {current_user['name']} ({current_user['role']} at {current_user['organizationName']}). Checks - Visual: {'PASS' if req.visualIntegrity else 'FAIL'}, Weight: {'PASS' if req.weightMatch else 'FAIL'}, Seals: {'PASS' if req.sealCheck else 'FAIL'}. Comments: {req.comments or 'None'}."
-    }
-
     next_status = (
         "COMPLETED" if is_legacy_acceptance and current_user["role"] == "MANUFACTURER"
         else "VERIFIED"
+    )
+    verification_event = _build_batch_event(
+        "BATCH_VERIFIED",
+        current_user,
+        now_str,
+        f"Physical packaging inspected by {current_user['name']} ({current_user['role']} at {current_user['organizationName']}). Checks - Visual: {'PASS' if req.visualIntegrity else 'FAIL'}, Weight: {'PASS' if req.weightMatch else 'FAIL'}, Seals: {'PASS' if req.sealCheck else 'FAIL'}. Comments: {req.comments or 'None'}.",
+        from_status=batch["status"],
+        to_status=next_status,
+        from_custodian=current_user["participantId"],
+        to_custodian=current_user["participantId"],
+        location=current_user["location"],
     )
     if is_legacy_acceptance:
         verification_record["verificationType"] = "LEGACY_TRANSFER_ACCEPTANCE"
@@ -864,15 +908,19 @@ def transfer_batch_ownership(batchId: str, req: TransferCreate, current_user: di
         "updatedAt": now_str,
     }
 
-    timeline_event = {
-        "type": "TRANSFER_REQUESTED",
-        "actor": current_user["participantId"],
-        "actorName": current_user["name"],
-        "actorRole": current_user["role"],
-        "date": now_str,
-        "location": current_user["location"],
-        "detail": f"Transfer initiated to {recipient['organizationName']} ({req.recipientId}). Note: {req.note or 'None'}."
-    }
+    timeline_event = _build_batch_event(
+        "TRANSFER_REQUESTED",
+        current_user,
+        now_str,
+        f"Transfer initiated to {recipient['organizationName']} ({req.recipientId}). Note: {req.note or 'None'}.",
+        from_status=batch["status"],
+        to_status="TRANSFER_PENDING",
+        from_custodian=current_user["participantId"],
+        to_custodian=current_user["participantId"],
+        transfer_id=transfer_id,
+        intended_custodian=req.recipientId,
+        location=current_user["location"],
+    )
 
     db["transfers"].insert_one(transfer_doc)
     reserved_batch = db["batches"].find_one_and_update(
@@ -1001,15 +1049,19 @@ def accept_handoff_transfer(
         raise HTTPException(status_code=409, detail="Transfer does not follow the required supply-chain sequence.")
 
     now_str = datetime.now(timezone.utc).isoformat()
-    timeline_event = {
-        "type": "TRANSFER_ACCEPTED",
-        "actor": current_user["participantId"],
-        "actorName": current_user["name"],
-        "actorRole": current_user["role"],
-        "date": now_str,
-        "location": current_user["location"],
-        "detail": f"Handoff accepted by {current_user['organizationName']} ({current_user['participantId']}). Physical checks passed. Remarks: {req.remarks}"
-    }
+    next_status = "COMPLETED" if current_user["role"] == "MANUFACTURER" else "VERIFIED"
+    timeline_event = _build_batch_event(
+        "TRANSFER_ACCEPTED",
+        current_user,
+        now_str,
+        f"Handoff accepted by {current_user['organizationName']} ({current_user['participantId']}). Physical checks passed. Remarks: {req.remarks}",
+        from_status="TRANSFER_PENDING",
+        to_status=next_status,
+        from_custodian=transfer["senderId"],
+        to_custodian=current_user["participantId"],
+        transfer_id=transferId,
+        location=current_user["location"],
+    )
     verification_record = {
         "verifiedBy": current_user["participantId"],
         "actorName": current_user["name"],
@@ -1029,7 +1081,6 @@ def accept_handoff_transfer(
         },
     }
     is_final_handoff = current_user["role"] == "MANUFACTURER"
-    next_status = "COMPLETED" if is_final_handoff else "VERIFIED"
     verification_status = f"Verified by {current_user['role'].title()}"
     if is_final_handoff:
         verification_status = "Verified by Manufacturer — Supply Chain Completed"
@@ -1118,15 +1169,19 @@ def reject_handoff_transfer(transferId: str, req: TransferReject, current_user: 
         raise HTTPException(status_code=409, detail="Transfer is no longer the active pending handoff for this batch.")
 
     now_str = datetime.now(timezone.utc).isoformat()
-    timeline_event = {
-        "type": "TRANSFER_REJECTED",
-        "actor": current_user["participantId"],
-        "actorName": current_user["name"],
-        "actorRole": current_user["role"],
-        "date": now_str,
-        "location": current_user["location"],
-        "detail": f"Handoff rejected by {current_user['organizationName']} ({current_user['participantId']}). Reason: {req.reason}"
-    }
+    timeline_event = _build_batch_event(
+        "TRANSFER_REJECTED",
+        current_user,
+        now_str,
+        f"Handoff rejected by {current_user['organizationName']} ({current_user['participantId']}). Reason: {req.reason}",
+        from_status="TRANSFER_PENDING",
+        to_status="REJECTED",
+        from_custodian=transfer["senderId"],
+        to_custodian=transfer["senderId"],
+        transfer_id=transferId,
+        intended_custodian=current_user["participantId"],
+        location=current_user["location"],
+    )
     rejection_record = {
         "verifiedBy": current_user["participantId"],
         "actorName": current_user["name"],
@@ -1303,15 +1358,17 @@ def report_batch_issue(batchId: str, req: IssueReport, current_user: dict = Depe
     if batch.get("status") not in ["READY_FOR_TRANSFER", "VERIFIED"]:
         raise HTTPException(status_code=409, detail="This batch cannot be escalated from its current lifecycle state.")
 
-    timeline_event = {
-        "type": "ISSUE_REPORTED",
-        "actor": current_user["participantId"],
-        "actorName": current_user["name"],
-        "actorRole": current_user["role"],
-        "date": now_str,
-        "location": current_user["location"],
-        "detail": f"Identification issue reported by {current_user['name']} ({current_user['role']}). Reason: {req.reason}. Description: {req.description}."
-    }
+    timeline_event = _build_batch_event(
+        "ISSUE_REPORTED",
+        current_user,
+        now_str,
+        f"Identification issue reported by {current_user['name']} ({current_user['role']}). Reason: {req.reason}. Description: {req.description}.",
+        from_status=batch["status"],
+        to_status="PENDING_EXPERT_REVIEW",
+        from_custodian=current_user["participantId"],
+        to_custodian=current_user["participantId"],
+        location=current_user["location"],
+    )
     issue_record = {
         "verifiedBy": current_user["participantId"],
         "actorName": current_user["name"],
@@ -1403,26 +1460,30 @@ def submit_expert_decision(batchId: str, req: ExpertDecision, current_user: dict
 
     if req.decision == "APPROVE":
         next_status = batch.get("expertReviewResumeStatus", "READY_FOR_TRANSFER")
-        timeline_event = {
-            "type": "EXPERT_VERIFIED",
-            "actor": current_user["participantId"],
-            "actorName": current_user["name"],
-            "actorRole": current_user["role"],
-            "date": now_str,
-            "location": current_user["location"],
-            "detail": f"Botanical identification issue reviewed and APPROVED by Expert {current_user['name']}. Notes: {req.notes}."
-        }
+        timeline_event = _build_batch_event(
+            "EXPERT_VERIFIED",
+            current_user,
+            now_str,
+            f"Botanical identification issue reviewed and APPROVED by Expert {current_user['name']}. Notes: {req.notes}.",
+            from_status="PENDING_EXPERT_REVIEW",
+            to_status=next_status,
+            from_custodian=batch.get("currentOwner"),
+            to_custodian=batch.get("currentOwner"),
+            location=current_user["location"],
+        )
     else:
         next_status = "REJECTED"
-        timeline_event = {
-            "type": "EXPERT_REJECTED",
-            "actor": current_user["participantId"],
-            "actorName": current_user["name"],
-            "actorRole": current_user["role"],
-            "date": now_str,
-            "location": current_user["location"],
-            "detail": f"Botanical identification issue reviewed and REJECTED by Expert {current_user['name']}. Reason: {req.notes}."
-        }
+        timeline_event = _build_batch_event(
+            "EXPERT_REJECTED",
+            current_user,
+            now_str,
+            f"Botanical identification issue reviewed and REJECTED by Expert {current_user['name']}. Reason: {req.notes}.",
+            from_status="PENDING_EXPERT_REVIEW",
+            to_status=next_status,
+            from_custodian=batch.get("currentOwner"),
+            to_custodian=batch.get("currentOwner"),
+            location=current_user["location"],
+        )
 
     verification_record = {
         "verifiedBy": current_user["participantId"],

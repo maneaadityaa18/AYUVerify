@@ -672,14 +672,51 @@ export const BatchDetails: React.FC = () => {
             </h3>
             <div className="relative border-l-2 border-slate-100 ml-3 pl-6 flex flex-col gap-6 text-left">
               {passport.history.map((event: any, idx: number) => (
-                <div key={idx} className="relative">
+                <div key={event.eventId || `${event.type || 'EVENT'}-${event.date || idx}-${idx}`} className="relative">
                   <span className="absolute -left-[31px] top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white border-2 border-ayur-green-600 ring-4 ring-white" />
                   <div className="flex flex-col text-left">
                     <span className="text-xs font-bold text-slate-900">
                       {event.type ? event.type.replace(/_/g, ' ') : 'EVENT'}
                     </span>
                     <span className="text-[11px] text-slate-600 mt-0.5">{event.detail}</span>
-                    <span className="text-[9px] text-slate-400 mt-1 font-semibold">
+                    {(event.actorName || event.actor || event.actorRole || event.actorOrganization) && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Recorded by {event.actorName || event.actor || 'Unknown participant'}
+                        {event.actorRole && ` (${event.actorRole})`}
+                        {event.actorOrganization && ` · ${event.actorOrganization}`}
+                      </span>
+                    )}
+                    {event.location && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Location: {event.location}
+                      </span>
+                    )}
+                    {(event.fromStatus !== undefined || event.toStatus !== undefined) && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Status: {event.fromStatus || 'Not set'} {'->'} {event.toStatus || 'Not set'}
+                      </span>
+                    )}
+                    {(event.fromCustodian !== undefined || event.toCustodian !== undefined) && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Custody: {event.fromCustodian || 'None'} {'->'} {event.toCustodian || 'None'}
+                      </span>
+                    )}
+                    {event.intendedCustodian && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Intended recipient: {event.intendedCustodian}
+                      </span>
+                    )}
+                    {event.transferId && (
+                      <span className="text-[11px] text-slate-600 mt-1">
+                        Transfer ID: {event.transferId}
+                      </span>
+                    )}
+                    {event.eventId && (
+                      <span className="text-[10px] text-slate-500 mt-1 font-mono">
+                        Audit event ID: {event.eventId}
+                      </span>
+                    )}
+                    <span className="text-[11px] text-slate-600 mt-1 font-semibold">
                       {new Date(event.date).toLocaleString()}
                     </span>
                   </div>
