@@ -4,15 +4,14 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar,
   MapPin,
-  QrCode,
   ArrowRightLeft,
   ShieldCheck,
-  Download,
   ClipboardCheck,
   ShieldAlert,
   Cpu,
   UserCheck,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { PageContainer } from '../components/PageContainer';
 import { Card } from '../components/Card';
 import { Button } from '../components/Button';
@@ -26,6 +25,7 @@ import { batchService } from '../services/batchService';
 import { transferService } from '../services/transferService';
 import { participantService } from '../services/participantService';
 import { getFriendlyErrorMessage } from '../services/api';
+import { getPublicBatchUrl } from '../utils/batchPassportUrl';
 
 export const BatchDetails: React.FC = () => {
   const { batchId } = useParams<{ batchId: string }>();
@@ -225,6 +225,7 @@ export const BatchDetails: React.FC = () => {
   }
 
   const { identification } = passport;
+  const publicBatchUrl = getPublicBatchUrl(passport.batchId);
 
   return (
     <PageContainer
@@ -728,28 +729,35 @@ export const BatchDetails: React.FC = () => {
 
         {/* QR Code sidebar container */}
         <div className="flex flex-col gap-6 w-full">
-          <Card className="p-6 text-center flex flex-col items-center gap-4" hoverable={false}>
-            <div className="p-4 bg-slate-50 border border-slate-100 rounded-xl relative group">
-              <QrCode className="h-32 w-32 text-slate-800" />
-            </div>
-            <div>
-              <h4 className="text-sm font-bold text-slate-900">Physical Packaging QR Label</h4>
-              <p className="text-[11px] text-slate-400 mt-1">
-                Print and attach this label. Scanners open the public batch lookup details page.
-              </p>
-            </div>
-            <a
-              href={`${window.location.origin}/public/batch/${passport.batchId}`}
-              target="_blank"
-              rel="noreferrer"
-              className="w-full"
-            >
-              <Button variant="secondary" size="sm" className="w-full gap-1.5 text-xs font-bold">
-                <Download className="h-3.5 w-3.5" />
-                View Label Link
-              </Button>
-            </a>
+          <Card
+            id="printable-batch-label"
+            className="batch-print-label p-6 text-center flex flex-col items-center gap-3"
+            hoverable={false}
+          >
+            <p className="text-xs font-bold uppercase tracking-wider text-slate-700">AyurVerify Batch Passport</p>
+            <QRCodeSVG
+              value={publicBatchUrl}
+              size={192}
+              level="M"
+              includeMargin
+              title={`QR code for batch ${passport.batchId}`}
+            />
+            <h2 className="text-xl font-extrabold text-slate-900">{passport.batchId}</h2>
+            <p className="text-sm font-semibold text-slate-800">
+              {passport.material?.materialName || 'Medicinal material'}
+            </p>
+            <p className="text-xs text-slate-600">Scan to view the public batch passport.</p>
+            <p className="break-all text-[10px] text-slate-600">
+              {publicBatchUrl}
+            </p>
           </Card>
+          <Button
+            variant="secondary"
+            onClick={() => window.print()}
+            className="w-full print:hidden"
+          >
+            Print batch label
+          </Button>
         </div>
       </div>
 

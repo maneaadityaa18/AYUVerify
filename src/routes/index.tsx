@@ -8,6 +8,7 @@ import { Landing } from '../pages/Landing';
 import { Login } from '../pages/Login';
 import { Register } from '../pages/Register';
 import { PublicBatch } from '../pages/PublicBatch';
+import { ScanBatch } from '../pages/ScanBatch';
 
 // App pages
 import { Dashboard } from '../pages/Dashboard';
@@ -49,6 +50,7 @@ export const router = createBrowserRouter([
       { path: 'auth/login', element: <Login /> },
       { path: 'auth/register', element: <Register /> },
       { path: 'public/batch/:batchId', element: <PublicBatch /> },
+      { path: 'scan', element: <ScanBatch /> },
     ],
   },
   

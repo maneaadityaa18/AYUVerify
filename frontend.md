@@ -349,6 +349,7 @@ Result
 ```
 
 A collector should be able to use the identification workflow from a phone.
+Mobile capture should prefer the rear camera where supported and offer practical photo guidance: one material per image, even lighting, steady focus, and a close view of identifying features. The current model is limited to Aloe vera and Amla.
 
 ---
 
@@ -363,6 +364,7 @@ Recommended routes:
 
 /auth/login
 /auth/register
+/scan (public QR scanner with manual batch-ID fallback)
 
 /app/dashboard
 /app/identify
@@ -370,6 +372,8 @@ Recommended routes:
 /app/batches
 /app/batches/:id
 /app/supply-chain
+
+Batch details should provide a printable QR label that opens the public batch passport.
 
 /expert/reviews
 /expert/reviews/:id
@@ -1525,6 +1529,14 @@ VITE_API_BASE_URL=http://localhost:8000/api/v1
 Production value should come from deployment environment.
 
 Never hard-code production URLs throughout components.
+
+Batch QR labels encode a public passport URL, not a signed token. Set
+`VITE_PUBLIC_APP_URL` to the canonical public frontend origin at build/deploy
+time (for example `https://ayurverify.example`) so printed labels do not point
+to a developer machine. When unset, the current browser origin is used. Scanned
+public URLs are parsed for their batch ID and resolved within the open AyurVerify
+app; the scanner also accepts a manually entered batch ID when camera access is
+unavailable.
 
 ---
 

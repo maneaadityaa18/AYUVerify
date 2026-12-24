@@ -37,6 +37,40 @@
   }
 }
 
+@media print {
+  @page {
+    size: 4in 6in;
+    margin: 0;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  #printable-batch-label,
+  #printable-batch-label * {
+    visibility: visible !important;
+  }
+
+  #printable-batch-label {
+    position: fixed !important;
+    inset: 0 !important;
+    display: flex !important;
+    width: 4in !important;
+    height: 6in !important;
+    box-sizing: border-box !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    margin: 0 !important;
+    padding: 0.25in !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: white !important;
+    box-shadow: none !important;
+  }
+}
+
 @layer components {
   .btn-primary {
     @apply bg-ayur-green-600 hover:bg-ayur-green-700 text-white font-medium px-4 py-2 rounded-lg transition-all focus:ring-2 focus:ring-offset-2 focus:ring-ayur-green-500 outline-none active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;

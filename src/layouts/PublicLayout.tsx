@@ -1,6 +1,6 @@
 import React from 'react';
 import { Outlet, Link } from 'react-router-dom';
-import { Leaf } from 'lucide-react';
+import { Leaf, QrCode } from 'lucide-react';
 
 export const PublicLayout: React.FC = () => {
   return (
@@ -23,6 +23,15 @@ export const PublicLayout: React.FC = () => {
             </span>
           </Link>
           <nav aria-label="Main" className="flex items-center gap-1 sm:gap-4">
+            <Link
+              to="/scan"
+              aria-label="Scan a batch QR code"
+              title="Scan a batch QR code"
+              className="min-h-11 min-w-11 flex items-center justify-center gap-1 text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-900 px-2 py-2 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700 rounded-lg"
+            >
+              <QrCode className="h-4 w-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Scan</span>
+            </Link>
             <Link
               to="/auth/login"
               className="min-h-11 flex items-center text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-900 px-2 sm:px-3 py-2 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ayur-green-700 rounded-lg"
